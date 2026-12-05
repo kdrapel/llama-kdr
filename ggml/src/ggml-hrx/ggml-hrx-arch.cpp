@@ -39,8 +39,8 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
 static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3 = ggml_hrx_tune_rdna3_5;
 static constexpr ggml_hrx_tune ggml_hrx_tune_rdna4 = ggml_hrx_tune_rdna3_5;
 
-// Tuned on gfx1201.
-static constexpr ggml_hrx_tune ggml_hrx_tune_gfx1201 = [] {
+// Tuned on gfx1201, shared by gfx1200. Both are discrete RDNA4 parts.
+static constexpr ggml_hrx_tune ggml_hrx_tune_gfx12 = [] {
     ggml_hrx_tune t = ggml_hrx_tune_rdna4;
     t.nodes_per_submit = 256;
     // hrx_stream_copy_d2h over the host link is slow. A device copy to mapped host memory is faster.
@@ -68,9 +68,9 @@ static constexpr ggml_hrx_arch ggml_hrx_archs[] = {
     { "gfx1150", "gfx1150", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
     { "gfx1151", "gfx1151", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
     { "gfx1152", "gfx1152", true, GGML_HRX_MATRIX_OP_WMMA_GFX11, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
-    // RDNA4. Only gfx1201 is tuned.
-    { "gfx1200", "gfx1200", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_16BIT, &ggml_hrx_tune_rdna4 },
-    { "gfx1201", "gfx1201", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx1201 },
+    // RDNA4. gfx1200 shares the gfx1201 tune.
+    { "gfx1200", "gfx1200", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx12 },
+    { "gfx1201", "gfx1201", true, GGML_HRX_MATRIX_OP_WMMA_GFX12, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx12 },
 };
 
 static constexpr bool ggml_hrx_archs_valid() {
