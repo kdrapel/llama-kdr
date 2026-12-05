@@ -4143,7 +4143,56 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     const int nb = n / QK_K;
 
-#if defined __AVX2__
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__AVX512VL__)
+
+    const __m128i uvalues128 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)kvalues_iq4nl), _mm_set1_epi8((char) 0x80));
+    const __m512i uvalues512 = _mm512_broadcast_i32x4(uvalues128);
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    const __m512i zero512 = _mm512_setzero_si512();
+
+    __m512 accum = _mm512_setzero_ps();
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        const uint8_t * qs = x[ibl].qs;
+        const int8_t  * q8 = y[ibl].qs;
+        uint16_t sh = x[ibl].scales_h;
+
+        __m512i sumi = _mm512_setzero_si512();
+        int32_t sum_bsums = 0;
+
+        for (int ib = 0; ib < QK_K/32; ib += 2) {
+            const __m256i q4bits = _mm256_loadu_si256((const __m256i *)qs);
+            qs += 32;
+            const __m256i q4lo = _mm256_and_si256(q4bits, m4b);
+            const __m256i q4hi = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4b);
+            const __m512i q4lh = _mm512_inserti64x4(_mm512_castsi256_si512(q4lo), q4hi, 1);
+            const __m512i q4idx = _mm512_shuffle_i64x2(q4lh, q4lh, 0xD8);
+            const __m512i u4b = _mm512_shuffle_epi8(uvalues512, q4idx);
+
+            const __m512i q8b = _mm512_loadu_si512((const __m512i *)q8);
+            q8 += 64;
+
+            const __m512i p32 = _mm512_dpbusd_epi32(zero512, u4b, q8b);
+
+            const int32_t ls1 = ((x[ibl].scales_l[ib/2] & 0xf) | ((sh << 4) & 0x30)) - 32;
+            const int32_t ls2 = ((x[ibl].scales_l[ib/2] >>  4) | ((sh << 2) & 0x30)) - 32;
+            sh >>= 4;
+
+            const __m512i vls = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(ls1)), _mm256_set1_epi32(ls2), 1);
+            sumi = _mm512_add_epi32(sumi, _mm512_mullo_epi32(p32, vls));
+
+            sum_bsums += ls1 * (int32_t)(y[ibl].bsums[2*ib + 0] + y[ibl].bsums[2*ib + 1])
+                       + ls2 * (int32_t)(y[ibl].bsums[2*ib + 2] + y[ibl].bsums[2*ib + 3]);
+        }
+
+        // u4b = q4 + 128, so subtract 128 * sum_bsums once per super-block
+        sumi = _mm512_sub_epi32(sumi, _mm512_zextsi128_si512(_mm_cvtsi32_si128(sum_bsums * 128)));
+        accum = _mm512_fmadd_ps(_mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ibl].d) * y[ibl].d),
+                _mm512_cvtepi32_ps(sumi), accum);
+    }
+
+    *s = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(accum), _mm512_extractf32x8_ps(accum, 1)));
+
+#elif defined __AVX2__
 
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
