@@ -1211,8 +1211,9 @@ protected:
         if (pos_min < 0) {
             return;
         }
+        // keep >= 2*step free cells so contiguous find_slot() succeeds across ring-buffer wrap
         const int32_t step    = std::max<int32_t>((int32_t) llama_n_ubatch(ctx_dft), std::max<int32_t>(n_incoming, block_size));
-        const int32_t reserve = step + 256;
+        const int32_t reserve = std::min<int32_t>(2 * step + 256, n_ctx_seq / 2);
         const int32_t n_keep  = std::max<int32_t>(0, n_ctx_seq - reserve);
         const llama_pos evict_end = pos_max_incoming - n_keep + 1;
         if (evict_end > pos_min) {
