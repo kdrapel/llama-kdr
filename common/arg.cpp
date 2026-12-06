@@ -2423,6 +2423,43 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD_SPARSE"));
     add_opt(common_arg(
+        {"--kv-compression"}, "LEVEL",
+        "ResidualKV / DeltaKV compression preset: none, light, medium, aggressive (default: none)",
+        [](common_params & params, const std::string & value) {
+            if (value == "none" || value == "off" || value == "0") {
+                params.kv_compression_level = LLAMA_KV_COMPRESSION_NONE;
+            } else if (value == "light" || value == "1") {
+                params.kv_compression_level = LLAMA_KV_COMPRESSION_LIGHT;
+            } else if (value == "medium" || value == "2") {
+                params.kv_compression_level = LLAMA_KV_COMPRESSION_MEDIUM;
+            } else if (value == "aggressive" || value == "3") {
+                params.kv_compression_level = LLAMA_KV_COMPRESSION_AGGRESSIVE;
+            } else {
+                throw std::invalid_argument(string_format("invalid --kv-compression level: %s (expected none|light|medium|aggressive)", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_COMPRESSION"));
+    add_opt(common_arg(
+        {"--kv-ref-stride"}, "N",
+        "anchor token stride for ResidualKV compression (0 = preset default)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-ref-stride must be >= 0");
+            }
+            params.kv_ref_stride = value;
+        }
+    ).set_env("LLAMA_ARG_KV_REF_STRIDE"));
+    add_opt(common_arg(
+        {"--kv-residual-bits"}, "N",
+        "residual quantization bit-width for ResidualKV (0 = preset default, or 2, 3, 4)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 2 && value != 3 && value != 4) {
+                throw std::invalid_argument("--kv-residual-bits must be 0, 2, 3, or 4");
+            }
+            params.kv_residual_bits = value;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDUAL_BITS"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),

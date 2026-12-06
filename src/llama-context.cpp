@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-residual.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -209,6 +210,9 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.kv_offload_sparse       = params.kv_offload_sparse;
+    cparams.kv_compression_level    = params.kv_compression_level;
+    cparams.kv_ref_stride           = params.kv_ref_stride;
+    cparams.kv_residual_bits        = params.kv_residual_bits;
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -518,15 +522,30 @@ llama_context::llama_context(
 
     // init the memory module
     if (!hparams.vocab_only) {
+        ggml_type eff_type_k = params.type_k;
+        ggml_type eff_type_v = params.type_v;
+        if (cparams.kv_compression_level != LLAMA_KV_COMPRESSION_NONE) {
+            const llama_kv_residual_config rcfg = llama_kv_residual_config_from_params(
+                    cparams.kv_compression_level, cparams.kv_ref_stride, cparams.kv_residual_bits);
+            eff_type_k = rcfg.ggml_residual_type;
+            eff_type_v = rcfg.ggml_residual_type;
+            LLAMA_LOG_INFO("%s: ResidualKV enabled: level=%s, ref_stride=%d, residual_bits=%d, pre_rope_k=%d, storage=%s\n",
+                    __func__, llama_kv_residual_level_name(rcfg.level), rcfg.ref_stride, rcfg.residual_bits,
+                    rcfg.pre_rope_k ? 1 : 0, ggml_type_name(rcfg.ggml_residual_type));
+        }
+
         llama_memory_params params_mem = {
-            /*.type_k            =*/ params.type_k,
-            /*.type_v            =*/ params.type_v,
-            /*.type_idx          =*/ params.type_idx,
-            /*.swa_full          =*/ params.swa_full,
-            /*.kv_offload_sparse =*/ params.kv_offload_sparse,
-            /*.ctx_type          =*/ cparams.ctx_type,
-            /*.mem_other         =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc          =*/ model.no_alloc(),
+            /*.type_k               =*/ eff_type_k,
+            /*.type_v               =*/ eff_type_v,
+            /*.type_idx             =*/ params.type_idx,
+            /*.swa_full             =*/ params.swa_full,
+            /*.kv_offload_sparse    =*/ params.kv_offload_sparse,
+            /*.kv_compression_level =*/ cparams.kv_compression_level,
+            /*.kv_ref_stride        =*/ cparams.kv_ref_stride,
+            /*.kv_residual_bits     =*/ cparams.kv_residual_bits,
+            /*.ctx_type             =*/ cparams.ctx_type,
+            /*.mem_other            =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc             =*/ model.no_alloc(),
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -4495,6 +4514,9 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.kv_offload_sparse           =*/ false,
+        /*.kv_compression_level        =*/ LLAMA_KV_COMPRESSION_NONE,
+        /*.kv_ref_stride               =*/ 0,
+        /*.kv_residual_bits            =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -606,6 +606,9 @@ struct common_params {
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
     bool kv_offload_sparse = false; // store sparse-attention main KV in zero-copy host-mapped memory
+    enum llama_kv_compression_level kv_compression_level = LLAMA_KV_COMPRESSION_NONE;
+    int32_t                         kv_ref_stride        = 0;
+    int32_t                         kv_residual_bits     = 0;
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device

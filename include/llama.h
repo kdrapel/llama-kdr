@@ -372,6 +372,13 @@ extern "C" {
         struct llama_sampler * sampler;
     };
 
+    enum llama_kv_compression_level {
+        LLAMA_KV_COMPRESSION_NONE       = 0,
+        LLAMA_KV_COMPRESSION_LIGHT      = 1,
+        LLAMA_KV_COMPRESSION_MEDIUM     = 2,
+        LLAMA_KV_COMPRESSION_AGGRESSIVE = 3,
+    };
+
     // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
     //       https://github.com/ggml-org/llama.cpp/pull/7544
     struct llama_context_params {
@@ -428,6 +435,10 @@ extern "C" {
                                 // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                                 // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool kv_offload_sparse; // store sparse-attention main KV in zero-copy host-mapped memory while keeping indexer/recurrent state on GPU [EXPERIMENTAL]
+
+        enum llama_kv_compression_level kv_compression_level; // ResidualKV / DeltaKV compression preset
+        int32_t                         kv_ref_stride;        // anchor stride for ResidualKV (0 = preset default)
+        int32_t                         kv_residual_bits;     // residual bit-width for ResidualKV (0 = preset default)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

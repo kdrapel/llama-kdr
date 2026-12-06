@@ -27,6 +27,11 @@ struct llama_memory_params {
     // keep sparse-attention main KV in zero-copy host-mapped memory
     bool kv_offload_sparse;
 
+    // ResidualKV / DeltaKV compression settings
+    llama_kv_compression_level kv_compression_level;
+    int32_t                    kv_ref_stride;
+    int32_t                    kv_residual_bits;
+
     llama_context_type ctx_type;
 
     llama_memory_t mem_other;
