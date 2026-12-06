@@ -837,6 +837,21 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                size_t mem_free  = 0;
+                size_t mem_total = 0;
+                ggml_backend_dev_memory(dev, &mem_free, &mem_total);
+                const size_t free_mib  = mem_free / (1024 * 1024);
+                const size_t total_mib = mem_total / (1024 * 1024);
+                const size_t used_mib  = total_mib >= free_mib ? total_mib - free_mib : 0;
+                SLT_INF(*this,
+                        "    vram [%-5s] = %5zu MiB free / %5zu MiB total (%5zu MiB used) | n_ctx_used = %d\n",
+                        ggml_backend_dev_name(dev), free_mib, total_mib, used_mib, (int) prompt.tokens.size());
+            }
+        }
     }
 
     json to_json(bool only_metrics = false) const {

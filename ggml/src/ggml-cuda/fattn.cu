@@ -7,16 +7,27 @@
 
 #if !defined(GGML_USE_MUSA)
 
+// columns per thread and pass of flash_attn_mask_to_sparse_indices, fewer for more queries to limit registers
+static constexpr __host__ __device__ int flash_attn_mask_to_sparse_indices_cpt(const int ncols1) {
+    return ncols1 == 1 ? 64 : (ncols1 == 2 ? 32 : 16);
+}
+
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
-template <int ncols1, bool oob>
-__launch_bounds__(256, 1)
+// coalesced loads of 8 columns, a thread then compacts cpt contiguous columns
+template <int ncols1, bool oob, bool aligned, int nthreads>
+__launch_bounds__(nthreads, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
         const int n_kv_max, const int64_t s31, const int64_t s33) {
     ggml_cuda_pdl_sync();
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int values_per_lane = 8;
+    constexpr int nwarps    = nthreads/warp_size;
+    constexpr int cpt       = flash_attn_mask_to_sparse_indices_cpt(ncols1);
+    constexpr int nload     = cpt/8;
+    using sel_t = std::conditional_t<nload == 8, uint64_t, std::conditional_t<nload == 4, uint32_t, uint16_t>>;
+    static_assert(nload == 8 || nload == 4 || nload == 2, "bad nload");
+
     const int tid      = threadIdx.x;
     const int warp     = tid / warp_size;
     const int lane     = tid % warp_size;
@@ -29,70 +40,83 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     const half * mask = mask_ptr + sequence*s33 + q0*s31;
     int32_t * indices = indices_ptr + (int64_t(sequence)*gridDim.x + group)*n_kv_max;
 
-    __shared__ int warp_offsets[256/warp_size];
-    __shared__ int row_count;
-    __shared__ int chunk_count;
+    __shared__ int warp_counts[nwarps];
+    // one byte per 8 columns: bit e is set if column 8*c + e is selected
+    __shared__ __align__(8) uint8_t sel_lds[nthreads*nload];
 
-    if (tid == 0) {
-        row_count = 0;
-    }
-    __syncthreads();
-
-    for (int i0 = 0; i0 < ne30; i0 += blockDim.x*values_per_lane) {
-        ggml_cuda_thread_mask_t selected_warp[values_per_lane];
-        int warp_count = 0;
+    int row_count = 0;
+    for (int i0 = 0; i0 < ne30; i0 += nthreads*cpt) {
+        // -inf has all exponent bits set, as does any other non-finite value
+        int4 tmp[ncols1][nload];
 #pragma unroll
-        for (int item = 0; item < values_per_lane; ++item) {
-            const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
-            bool selected = false;
-            if (i < ne30) {
+        for (int q = 0; q < ncols1; ++q) {
 #pragma unroll
-                for (int q = 0; q < ncols1; ++q) {
-                    selected |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]));
+            for (int l = 0; l < nload; ++l) {
+                const int i = i0 + 8*(l*nthreads + tid);
+                tmp[q][l] = make_int4(0x7c007c00, 0x7c007c00, 0x7c007c00, 0x7c007c00);
+                if (oob && q >= q1 - q0) {
+                    continue;
+                }
+                if constexpr (aligned) {
+                    if (i < ne30) {
+                        ggml_cuda_memcpy_1<16>(&tmp[q][l], mask + q*s31 + i);
+                    }
+                } else {
+                    __align__(16) half h[8];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        h[e] = i + e < ne30 ? mask[q*s31 + i + e] : __ushort_as_half(0x7c00);
+                    }
+                    ggml_cuda_memcpy_1<16>(&tmp[q][l], h);
                 }
             }
-            selected_warp[item] = ggml_cuda_ballot((int) selected);
-            warp_count += ggml_cuda_popc(selected_warp[item]);
         }
-
-        if (lane == 0) {
-            warp_offsets[warp] = warp_count;
-        }
-        __syncthreads();
-
-        if (tid == 0) {
-            int offset = 0;
 #pragma unroll
-            for (int iw = 0; iw < 256/warp_size; ++iw) {
-                const int count = warp_offsets[iw];
-                warp_offsets[iw] = offset;
-                offset += count;
-            }
-            chunk_count = offset;
-        }
-        __syncthreads();
-
-        const ggml_cuda_thread_mask_t lane_mask = lane == 0 ? 0 : ((ggml_cuda_thread_mask_t)1 << lane) - 1;
-        int warp_item_offset = 0;
+        for (int l = 0; l < nload; ++l) {
+            uint32_t sel_l = 0;
 #pragma unroll
-        for (int item = 0; item < values_per_lane; ++item) {
-            const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
-            const int dst = row_count + warp_offsets[warp] + warp_item_offset + ggml_cuda_popc(selected_warp[item] & lane_mask);
-            if ((selected_warp[item] & ((ggml_cuda_thread_mask_t)1 << lane)) && dst < n_kv_max) {
-                indices[dst] = i;
+            for (int q = 0; q < ncols1; ++q) {
+                const int w[4] = {tmp[q][l].x, tmp[q][l].y, tmp[q][l].z, tmp[q][l].w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    sel_l |= uint32_t((w[k] & 0x00007c00) != 0x00007c00) << (2*k + 0);
+                    sel_l |= uint32_t((w[k] & 0x7c000000) != 0x7c000000) << (2*k + 1);
+                }
             }
-            warp_item_offset += ggml_cuda_popc(selected_warp[item]);
+            sel_lds[l*nthreads + tid] = sel_l;
         }
         __syncthreads();
 
-        if (tid == 0) {
-            row_count += chunk_count;
+        const int i_t = i0 + tid*cpt;
+        sel_t sel_bits;
+        memcpy(&sel_bits, sel_lds + tid*nload, sizeof(sel_bits));
+        uint64_t sel = sel_bits;
+
+        const int cnt  = __popcll(sel);
+        const int incl = warp_prefix_inclusive_sum<int, warp_size>(cnt);
+        if (lane == warp_size - 1) {
+            warp_counts[warp] = incl;
         }
+        __syncthreads();
+
+        int dst   = row_count + incl - cnt;
+        int total = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            const int c = warp_counts[w];
+            dst   += w < warp ? c : 0;
+            total += c;
+        }
+        while (sel != 0 && dst < n_kv_max) {
+            indices[dst++] = i_t + __ffsll((unsigned long long) sel) - 1;
+            sel &= sel - 1;
+        }
+        row_count += total;
         __syncthreads();
     }
 
     const int count = min(row_count, n_kv_max);
-    for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
+    for (int i = count + tid; i < n_kv_max; i += nthreads) {
         indices[i] = -1;
     }
     if (tid == 0) {
@@ -102,6 +126,35 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
+}
+
+template <bool aligned, int nthreads>
+static void launch_mask_to_sparse_indices(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, const int32_t n_queries, const int32_t ncols1, const int32_t n_kv_max,
+        const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(nthreads, 1, 1), 0, stream);
+    const auto kernel = ncols1 == 1        ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
+                        ncols1 == 2        ? flash_attn_mask_to_sparse_indices<2, false, aligned, nthreads> :
+                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> :
+                                             flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool aligned>
+static void launch_mask_to_sparse_indices(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, const int32_t n_queries, const int32_t ncols1, const int32_t n_kv_max,
+        const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
+    // the smallest block that scans the row in one pass
+    const int64_t cpt = flash_attn_mask_to_sparse_indices_cpt(ncols1);
+    if (mask->ne[0] <= 256*cpt) {
+        launch_mask_to_sparse_indices<aligned, 256>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+    } else if (mask->ne[0] <= 512*cpt) {
+        launch_mask_to_sparse_indices<aligned, 512>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+    } else {
+        launch_mask_to_sparse_indices<aligned, 1024>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+    }
 }
 #endif // !defined(GGML_USE_MUSA)
 
@@ -114,16 +167,14 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
-    const dim3 block_dim(256, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
-                                             flash_attn_mask_to_sparse_indices<8, false>;
-    ggml_cuda_kernel_launch(kernel, launch_params,
-        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
-    CUDA_CHECK(cudaGetLastError());
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 8);
+
+    if (mask->ne[0] % 8 == 0 && s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % 16 == 0) {
+        launch_mask_to_sparse_indices<true>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+    } else {
+        launch_mask_to_sparse_indices<false>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+    }
 #endif // !defined(GGML_USE_MUSA)
 }
 
@@ -144,7 +195,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    if (GGML_CUDA_CC_IS_GCN(cc)) {
+    if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;
@@ -192,6 +243,27 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const int cc, const ggml_tensor * dst) {
+    GGML_UNUSED(cc);
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    if (!mask || mask->ne[2] != 1 || mask->ne[1] < Q->ne[1] || dst->src[5] ||
+            ggml_flash_attn_ext_bias_is_indexed(dst) || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const int64_t ncols1 = Q->ne[1] == 1 ? 1 : 2;
+    return K->ne[1] >= 2 * ncols1 * int64_t(n_kv_max);
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -214,10 +286,15 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
+    // On AMD WMMA, 16x16 WMMA tiles require ncols1*ncols2 >= 16.
+    if (amd_wmma_available(cc) && ncols1*ncols2 < 16) {
+        return false;
+    }
+
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || amd_wmma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
@@ -893,6 +970,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
+    // skip permanent full-cache F16 scratch reservation for mapped KV
+    if (ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V)) {
+        return ggml_nbytes(dst);
+    }
+
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
     bool need_f16_K = false;
@@ -919,9 +1001,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+static void ggml_cuda_flash_attn_ext_dispatch_kernel(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const best_fattn_kernel kernel) {
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
@@ -934,6 +1015,397 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
+}
+
+#if !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ void dequantize_V_f32_4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const float * x = (const float *) vx + i0;
+    float * d = (float *) dst;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        d[l] = x[l];
+    }
+}
+
+template <dequantize_V_t dequant_fn>
+static __global__ void gather_dequant_rows_to_f16(
+        const char * __restrict__ src,
+        half * __restrict__ dst,
+        const int32_t * __restrict__ indices,
+        const int n_live,
+        const int n_live_pad,
+        const int n_elems,
+        const size_t src_row_bytes) {
+#ifdef FP16_AVAILABLE
+    const int r = blockIdx.x;
+    if (r >= n_live_pad) {
+        return;
+    }
+    half2 * drow = (half2 *)(dst + (size_t)r * n_elems);
+    const int n_quads = n_elems / 4;
+    if (r >= n_live) {
+        const half2 zero = __float22half2_rn(make_float2(0.0f, 0.0f));
+        for (int q = threadIdx.x; q < n_quads; q += blockDim.x) {
+            drow[2*q + 0] = zero;
+            drow[2*q + 1] = zero;
+        }
+        return;
+    }
+    const int32_t src_row = indices ? indices[r] : r;
+    const void * srow = src + (size_t)(src_row > 0 ? src_row : 0) * src_row_bytes;
+    for (int q = threadIdx.x; q < n_quads; q += blockDim.x) {
+        float tmp[4];
+        dequant_fn(srow, tmp, (int64_t)q * 4);
+        drow[2*q + 0] = __float22half2_rn(make_float2(tmp[0], tmp[1]));
+        drow[2*q + 1] = __float22half2_rn(make_float2(tmp[2], tmp[3]));
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, indices, n_live, n_live_pad, n_elems, src_row_bytes);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
+static __global__ void gather_mask_rows_f16(
+        const half * __restrict__ mask_base,
+        half * __restrict__ dst_mask,
+        const int32_t * __restrict__ indices,
+        const int n_live,
+        const int n_live_pad,
+        const int nq_cur,
+        const int64_t s31) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int q = blockIdx.y;
+    if (r >= n_live_pad || q >= nq_cur) {
+        return;
+    }
+    if (r >= n_live) {
+        dst_mask[(size_t)q * n_live_pad + r] = __float2half(-INFINITY);
+    } else {
+        const int32_t src_col = indices ? indices[r] : r;
+        dst_mask[(size_t)q * n_live_pad + r] = mask_base[q * s31 + src_col];
+    }
+}
+
+static void launch_gather_dequant_to_f16(
+        const ggml_tensor * src,
+        const char * src_base,
+        half * dst_f16,
+        const int32_t * indices,
+        int n_live,
+        int n_live_pad,
+        cudaStream_t stream) {
+    const int n_elems = (int)(src->ne[0] * src->ne[2]);
+    const size_t row_bytes = src->nb[1];
+    GGML_ASSERT(n_elems % 4 == 0);
+    GGML_ASSERT(row_bytes == (size_t)src->ne[2] * src->nb[2]);
+    switch (src->type) {
+        case GGML_TYPE_F32:
+            gather_dequant_rows_to_f16<dequantize_V_f32_4><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_F16:
+            gather_dequant_rows_to_f16<dequantize_V_f16<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_BF16:
+            gather_dequant_rows_to_f16<dequantize_V_bf16<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_F8_E4M3:
+            gather_dequant_rows_to_f16<dequantize_V_f8_e4m3<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_Q4_0:
+            gather_dequant_rows_to_f16<dequantize_V_q4_0<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_Q4_1:
+            gather_dequant_rows_to_f16<dequantize_V_q4_1<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_Q5_0:
+            gather_dequant_rows_to_f16<dequantize_V_q5_0<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_Q5_1:
+            gather_dequant_rows_to_f16<dequantize_V_q5_1<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        case GGML_TYPE_Q8_0:
+            gather_dequant_rows_to_f16<dequantize_V_q8_0<float, 4>><<<n_live_pad, 128, 0, stream>>>(
+                src_base, dst_f16, indices, n_live, n_live_pad, n_elems, row_bytes);
+            break;
+        default:
+            GGML_ABORT("mapped KV gather_dequant_to_f16: unsupported KV type %s", ggml_type_name(src->type));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void ggml_cuda_flash_attn_ext_mapped_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+
+    ggml_cuda_pool & pool = ctx.pool();
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t n_q       = Q->ne[1];
+    const int64_t n_seq     = Q->ne[3];
+    const int64_t n_kv      = K->ne[1];
+    const int64_t n_k_elems = K->ne[0] * K->ne[2];
+    const int64_t n_v_elems = V->ne[0] * V->ne[2];
+
+    if (kv_rows != nullptr) {
+        const int32_t n_live     = (int32_t)kv_rows->ne[0];
+        const int32_t n_live_pad = std::max<int32_t>(256, (n_live + 255) & ~255);
+        ggml_cuda_pool_alloc<half> K_tile_f16(pool, (size_t)n_live_pad * n_k_elems);
+        ggml_cuda_pool_alloc<half> V_tile_f16(pool);
+        if (!V_is_K_view) {
+            V_tile_f16.alloc((size_t)n_live_pad * n_v_elems);
+        }
+        ggml_cuda_pool_alloc<half> mask_tile(pool);
+        if (mask != nullptr && n_live_pad != n_live) {
+            mask_tile.alloc((size_t)n_live_pad * n_q);
+        }
+        const int64_t s31 = mask ? (mask->nb[1] / sizeof(half)) : 0;
+        const int64_t s33 = mask ? (mask->nb[3] / sizeof(half)) : 0;
+
+        for (int64_t seq = 0; seq < n_seq; ++seq) {
+            const char * K_seq = (const char *)K->data + (seq % K->ne[3]) * K->nb[3];
+            const char * V_seq = (const char *)V->data + (seq % V->ne[3]) * V->nb[3];
+            const int32_t * rows_seq = (const int32_t *)((const char *)kv_rows->data + (seq % kv_rows->ne[3]) * kv_rows->nb[3]);
+            launch_gather_dequant_to_f16(K, K_seq, K_tile_f16.ptr, rows_seq, n_live, n_live_pad, stream);
+            if (!V_is_K_view) {
+                launch_gather_dequant_to_f16(V, V_seq, V_tile_f16.ptr, rows_seq, n_live, n_live_pad, stream);
+            }
+
+            ggml_tensor sub_Q = *Q;
+            sub_Q.ne[3]    = 1;
+            sub_Q.data     = (char *)Q->data + seq * Q->nb[3];
+            sub_Q.view_src = nullptr;
+
+            ggml_tensor sub_K = *K;
+            sub_K.type     = GGML_TYPE_F16;
+            sub_K.ne[1]    = n_live_pad;
+            sub_K.ne[3]    = 1;
+            sub_K.nb[0]    = sizeof(half);
+            sub_K.nb[2]    = (size_t)K->ne[0] * sizeof(half);
+            sub_K.nb[1]    = (size_t)K->ne[2] * sub_K.nb[2];
+            sub_K.nb[3]    = (size_t)n_live_pad * sub_K.nb[1];
+            sub_K.data     = K_tile_f16.ptr;
+            sub_K.view_src = nullptr;
+            sub_K.buffer   = nullptr;
+
+            ggml_tensor sub_V = *V;
+            sub_V.type      = GGML_TYPE_F16;
+            sub_V.ne[1]     = n_live_pad;
+            sub_V.ne[3]     = 1;
+            sub_V.nb[0]     = sizeof(half);
+            sub_V.nb[2]     = (size_t)V->ne[0] * sizeof(half);
+            sub_V.nb[1]     = (size_t)V->ne[2] * sub_V.nb[2];
+            sub_V.nb[3]     = (size_t)n_live_pad * sub_V.nb[1];
+            sub_V.data      = V_is_K_view ? K_tile_f16.ptr : V_tile_f16.ptr;
+            sub_V.view_src  = V_is_K_view ? &sub_K : nullptr;
+            sub_V.view_offs = 0;
+            sub_V.buffer    = nullptr;
+
+            ggml_tensor sub_mask;
+            if (mask != nullptr) {
+                sub_mask = *mask;
+                sub_mask.ne[0] = n_live_pad;
+                sub_mask.ne[1] = n_q;
+                sub_mask.ne[2] = 1;
+                sub_mask.ne[3] = 1;
+                sub_mask.nb[0] = sizeof(half);
+                sub_mask.nb[1] = (size_t)n_live_pad * sizeof(half);
+                sub_mask.nb[2] = (size_t)n_q * sub_mask.nb[1];
+                sub_mask.nb[3] = sub_mask.nb[2];
+                if (n_live_pad != n_live) {
+                    const half * mask_base = (const half *)mask->data + (seq % mask->ne[3]) * s33;
+                    const dim3 grid((n_live_pad + 255) / 256, (int)n_q, 1);
+                    gather_mask_rows_f16<<<grid, 256, 0, stream>>>(
+                        mask_base, mask_tile.ptr, nullptr, n_live, n_live_pad, (int)n_q, s31);
+                    CUDA_CHECK(cudaGetLastError());
+                    sub_mask.data = mask_tile.ptr;
+                } else {
+                    sub_mask.data = (char *)mask->data + (seq % mask->ne[3]) * mask->nb[3];
+                }
+                sub_mask.view_src = nullptr;
+                sub_mask.buffer   = nullptr;
+            }
+
+            ggml_tensor sub_dst = *dst;
+            sub_dst.ne[3]  = 1;
+            sub_dst.data   = (char *)dst->data + seq * dst->nb[3];
+            sub_dst.src[0] = &sub_Q;
+            sub_dst.src[1] = &sub_K;
+            sub_dst.src[2] = &sub_V;
+            sub_dst.src[3] = mask ? &sub_mask : nullptr;
+            sub_dst.src[5] = nullptr;
+            int32_t zero_n_kv_max = 0;
+            memcpy((char *)sub_dst.op_params + 4 * sizeof(int32_t), &zero_n_kv_max, sizeof(int32_t));
+
+            ggml_cuda_flash_attn_ext_dispatch_kernel(ctx, &sub_dst, ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), &sub_dst));
+        }
+        return;
+    }
+
+    const int32_t G        = (n_q == 1) ? 1 : 8;
+    const int64_t n_groups = (n_q + G - 1) / G;
+    const int64_t n_lists  = n_groups * n_seq;
+
+    const int32_t n_kv_max_query = ggml_get_op_params_i32(dst, 4);
+    const int32_t n_kv_max_group = (mask && n_kv_max_query > 0)
+        ? (int32_t)std::min<int64_t>(n_kv, (int64_t)G * n_kv_max_query)
+        : (int32_t)n_kv;
+
+    ggml_cuda_pool_alloc<int32_t> indices_buf(pool);
+    std::vector<int32_t> h_counts(n_lists, (int32_t)n_kv);
+
+    if (mask != nullptr) {
+        indices_buf.alloc((size_t)n_kv_max_group * n_lists + n_lists);
+        int32_t * d_indices = indices_buf.ptr;
+        int32_t * d_counts  = d_indices + (size_t)n_kv_max_group * n_lists;
+        ggml_cuda_flash_attn_ext_compact_mask(mask, d_indices, d_counts, (int32_t)n_q, G, n_kv_max_group, stream);
+        CUDA_CHECK(cudaMemcpyAsync(h_counts.data(), d_counts, n_lists * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    int32_t max_live = 0;
+    for (int32_t c : h_counts) {
+        if (c > max_live) {
+            max_live = c;
+        }
+    }
+    const int32_t max_live_pad = std::max<int32_t>(256, (max_live + 255) & ~255);
+
+    ggml_cuda_pool_alloc<half> K_tile_f16(pool, (size_t)max_live_pad * n_k_elems);
+    ggml_cuda_pool_alloc<half> V_tile_f16(pool);
+    if (!V_is_K_view) {
+        V_tile_f16.alloc((size_t)max_live_pad * n_v_elems);
+    }
+    ggml_cuda_pool_alloc<half> mask_tile(pool);
+    if (mask != nullptr) {
+        mask_tile.alloc((size_t)max_live_pad * G);
+    }
+
+    const int64_t s31 = mask ? (mask->nb[1] / sizeof(half)) : 0;
+    const int64_t s33 = mask ? (mask->nb[3] / sizeof(half)) : 0;
+
+    for (int64_t seq = 0; seq < n_seq; ++seq) {
+        const char * K_seq = (const char *)K->data + (seq % K->ne[3]) * K->nb[3];
+        const char * V_seq = (const char *)V->data + (seq % V->ne[3]) * V->nb[3];
+
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const int64_t q0       = g * G;
+            const int32_t nq_cur   = (int32_t)std::min<int64_t>(G, n_q - q0);
+            const int64_t list_idx = seq * n_groups + g;
+            const int32_t n_live   = h_counts[list_idx];
+
+            ggml_tensor sub_dst = *dst;
+            sub_dst.ne[2] = nq_cur;
+            sub_dst.ne[3] = 1;
+            sub_dst.nb[3] = (size_t)nq_cur * sub_dst.nb[2];
+            sub_dst.data  = (char *)dst->data + seq * dst->nb[3] + q0 * dst->nb[2];
+
+            if (n_live == 0) {
+                CUDA_CHECK(cudaMemsetAsync(sub_dst.data, 0, (size_t)nq_cur * sub_dst.nb[2], stream));
+                continue;
+            }
+
+            const int32_t n_live_pad = std::max<int32_t>(256, (n_live + 255) & ~255);
+            const int32_t * grp_indices = mask ? (indices_buf.ptr + list_idx * n_kv_max_group) : nullptr;
+
+            launch_gather_dequant_to_f16(K, K_seq, K_tile_f16.ptr, grp_indices, n_live, n_live_pad, stream);
+            if (!V_is_K_view) {
+                launch_gather_dequant_to_f16(V, V_seq, V_tile_f16.ptr, grp_indices, n_live, n_live_pad, stream);
+            }
+
+            if (mask != nullptr) {
+                const half * mask_base = (const half *)mask->data + (seq % mask->ne[3]) * s33 + q0 * s31;
+                const dim3 grid((n_live_pad + 255) / 256, nq_cur, 1);
+                gather_mask_rows_f16<<<grid, 256, 0, stream>>>(
+                    mask_base, mask_tile.ptr, grp_indices, n_live, n_live_pad, nq_cur, s31);
+                CUDA_CHECK(cudaGetLastError());
+            }
+
+            ggml_tensor sub_Q = *Q;
+            sub_Q.ne[1]    = nq_cur;
+            sub_Q.ne[3]    = 1;
+            sub_Q.data     = (char *)Q->data + seq * Q->nb[3] + q0 * Q->nb[1];
+            sub_Q.view_src = nullptr;
+
+            ggml_tensor sub_K = *K;
+            sub_K.type     = GGML_TYPE_F16;
+            sub_K.ne[1]    = n_live_pad;
+            sub_K.ne[3]    = 1;
+            sub_K.nb[0]    = sizeof(half);
+            sub_K.nb[2]    = (size_t)K->ne[0] * sizeof(half);
+            sub_K.nb[1]    = (size_t)K->ne[2] * sub_K.nb[2];
+            sub_K.nb[3]    = (size_t)n_live_pad * sub_K.nb[1];
+            sub_K.data     = K_tile_f16.ptr;
+            sub_K.view_src = nullptr;
+            sub_K.buffer   = nullptr;
+
+            ggml_tensor sub_V = *V;
+            sub_V.type      = GGML_TYPE_F16;
+            sub_V.ne[1]     = n_live_pad;
+            sub_V.ne[3]     = 1;
+            sub_V.nb[0]     = sizeof(half);
+            sub_V.nb[2]     = (size_t)V->ne[0] * sizeof(half);
+            sub_V.nb[1]     = (size_t)V->ne[2] * sub_V.nb[2];
+            sub_V.nb[3]     = (size_t)n_live_pad * sub_V.nb[1];
+            sub_V.data      = V_is_K_view ? K_tile_f16.ptr : V_tile_f16.ptr;
+            sub_V.view_src  = V_is_K_view ? &sub_K : nullptr;
+            sub_V.view_offs = 0;
+            sub_V.buffer    = nullptr;
+
+            ggml_tensor sub_mask;
+            if (mask != nullptr) {
+                sub_mask = *mask;
+                sub_mask.type     = GGML_TYPE_F16;
+                sub_mask.ne[0]    = n_live_pad;
+                sub_mask.ne[1]    = nq_cur;
+                sub_mask.ne[2]    = 1;
+                sub_mask.ne[3]    = 1;
+                sub_mask.nb[0]    = sizeof(half);
+                sub_mask.nb[1]    = (size_t)n_live_pad * sizeof(half);
+                sub_mask.nb[2]    = (size_t)nq_cur * sub_mask.nb[1];
+                sub_mask.nb[3]    = sub_mask.nb[2];
+                sub_mask.data     = mask_tile.ptr;
+                sub_mask.view_src = nullptr;
+                sub_mask.buffer   = nullptr;
+            }
+
+            sub_dst.src[0] = &sub_Q;
+            sub_dst.src[1] = &sub_K;
+            sub_dst.src[2] = &sub_V;
+            sub_dst.src[3] = mask ? &sub_mask : nullptr;
+            sub_dst.src[5] = nullptr;
+            int32_t zero_n_kv_max = 0;
+            memcpy((char *)sub_dst.op_params + 4 * sizeof(int32_t), &zero_n_kv_max, sizeof(int32_t));
+
+            ggml_cuda_flash_attn_ext_dispatch_kernel(ctx, &sub_dst, ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), &sub_dst));
+        }
+    }
+}
+#endif // !defined(GGML_USE_MUSA)
+
+void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_set_device(ctx.device);
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+#if !defined(GGML_USE_MUSA)
+    const bool mapped_kv = ggml_cuda_tensor_is_mapped(dst->src[1]) || ggml_cuda_tensor_is_mapped(dst->src[2]);
+    if (mapped_kv && (dst->src[5] == nullptr || dst->src[0]->ne[1] > 1 || kernel != BEST_FATTN_KERNEL_VEC)) {
+        ggml_cuda_flash_attn_ext_mapped_prefill(ctx, dst);
+        return;
+    }
+#endif // !defined(GGML_USE_MUSA)
+    ggml_cuda_flash_attn_ext_dispatch_kernel(ctx, dst, kernel);
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
