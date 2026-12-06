@@ -1199,6 +1199,65 @@ protected:
         selftest_feature_source();
     }
 
+    // evict oldest entries from a windowed draft KV cache while preserving true target positions
+    void trim_draft_kv(llama_seq_id seq_id, llama_pos pos_max_incoming, int32_t n_incoming) {
+        auto * ctx_dft = this->params.ctx_dft;
+        const int32_t n_ctx_seq = (int32_t) llama_n_ctx_seq(ctx_dft);
+        if (n_ctx_seq >= (int32_t) llama_n_ctx_seq(this->params.ctx_tgt)) {
+            return;
+        }
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const llama_pos pos_min = llama_memory_seq_pos_min(mem_dft, seq_id);
+        if (pos_min < 0) {
+            return;
+        }
+        const int32_t step    = std::max<int32_t>((int32_t) llama_n_ubatch(ctx_dft), std::max<int32_t>(n_incoming, block_size));
+        const int32_t reserve = step + 256;
+        const int32_t n_keep  = std::max<int32_t>(0, n_ctx_seq - reserve);
+        const llama_pos evict_end = pos_max_incoming - n_keep + 1;
+        if (evict_end > pos_min) {
+            const llama_pos evict_aligned = std::max(evict_end, pos_min + step);
+            llama_memory_seq_rm(mem_dft, seq_id, 0, evict_aligned);
+        }
+    }
+
+    int32_t decode_draft_retry(llama_batch_ext * batch_dft, llama_seq_id seq_id_only = -1) {
+        auto * ctx_dft = this->params.ctx_dft;
+        int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft);
+        if (rc != 1) {
+            return rc;
+        }
+        const int32_t n_ctx_seq = (int32_t) llama_n_ctx_seq(ctx_dft);
+        if (n_ctx_seq >= (int32_t) llama_n_ctx_seq(this->params.ctx_tgt)) {
+            return rc;
+        }
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const int32_t evict_chunk = std::max<int32_t>((int32_t) llama_n_ubatch(ctx_dft), 256);
+        auto evict_seq = [&](llama_seq_id sid, bool clear_all) {
+            const llama_pos pmin = llama_memory_seq_pos_min(mem_dft, sid);
+            if (pmin < 0) {
+                return;
+            }
+            if (clear_all) {
+                llama_memory_seq_rm(mem_dft, sid, -1, -1);
+            } else {
+                llama_memory_seq_rm(mem_dft, sid, 0, pmin + evict_chunk);
+            }
+        };
+        for (int attempt = 0; attempt < 2 && rc == 1; ++attempt) {
+            const bool clear_all = (attempt == 1);
+            if (seq_id_only >= 0) {
+                evict_seq(seq_id_only, clear_all);
+            } else {
+                for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+                    evict_seq(sid, clear_all);
+                }
+            }
+            rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft);
+        }
+        return rc;
+    }
+
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
@@ -1475,6 +1534,8 @@ public:
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+                const llama_pos p_max = batch_in.tokens[i_batch_beg[seq_id] + offset + n_chunk - 1].pos[0];
+                trim_draft_kv(seq_id, p_max, n_chunk);
 
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
@@ -1486,7 +1547,7 @@ public:
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
 
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    const int32_t rc = decode_draft_retry(batch_inject.get(), seq_id);
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                                 __func__, rc, (int) n_chunk, (int) offset);
@@ -1517,7 +1578,7 @@ public:
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                const int32_t rc = decode_draft_retry(batch_inject.get(), seq_id);
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1552,6 +1613,7 @@ public:
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
+            trim_draft_kv(seq_id, n + n_block_tokens - 1, n_block_tokens);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1564,7 +1626,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = decode_draft_retry(batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1796,7 +1858,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = decode_draft_retry(batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1948,6 +2010,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
+            trim_draft_kv(seq_id, n + n_block_tokens - 1, n_block_tokens);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1960,7 +2023,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = decode_draft_retry(batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2141,7 +2204,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = decode_draft_retry(batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -3513,8 +3576,13 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
 
-    // the draft context holds as many tokens per sequence as the target context
-    cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    // the draft context holds as many tokens per sequence as the target context unless capped
+    const uint32_t n_ctx_tgt = llama_n_ctx(ctx_tgt);
+    if (params.speculative.draft.n_ctx > 0 && (uint32_t) params.speculative.draft.n_ctx < n_ctx_tgt) {
+        cparams.n_ctx = (uint32_t) params.speculative.draft.n_ctx;
+    } else {
+        cparams.n_ctx = n_ctx_tgt;
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?

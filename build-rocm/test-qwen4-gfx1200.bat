@@ -9,13 +9,13 @@ set "DFLASH_MODEL=D:/40-49 Assets/44 AI Models/Qwen4/dflash2-Qwen4-35B-A3B-Q8_0.
 set "CTX=131072"
 set "GGML_CUDA_DISABLE_GRAPHS=1"
 set "COMMON_FLAGS=-ctk q8_0 -ctv q8_0 -fa on -b 2048"
-set "SERVER_KV_FLAGS=-cti q8_0"
+set "SERVER_KV_FLAGS=-cti q8_0 --kv-dynamic"
 set "SERVER_THREADS=-t 8 -tb 8 --poll 100"
 set "SAMPLE_FLAGS=--temp 0.6 --top-p 0.95 --top-k 20"
 set "MTP_FLAGS=--spec-type draft-mtp --spec-draft-n-max 2"
 if exist "%DFLASH_MODEL%" (
-    set "SPEC_FLAGS=--spec-type draft-dflash -md "%DFLASH_MODEL%" --spec-draft-n-max 3 --spec-draft-feature-source attn_mix"
-    set "SPEC_DESC=DFlash2 Q8_0 n_max=3 attn_mix"
+    set "SPEC_FLAGS=--spec-type draft-dflash -md "%DFLASH_MODEL%" --spec-draft-n-max 3 --spec-draft-feature-source attn_mix --spec-draft-n-ctx 4096"
+    set "SPEC_DESC=DFlash2 Q8_0 n_max=3 attn_mix dft-ctx=4k"
 ) else (
     set "SPEC_FLAGS=%MTP_FLAGS%"
     set "SPEC_DESC=MTP2 on GPU"
@@ -36,7 +36,7 @@ if not "%MODE%"=="" goto :dispatch
 echo ======================================================================
 echo  Qwen4-35B-A3B gfx1200 (RX 9060 XT 16GB) - 128k ctx Tuned Launcher
 echo ======================================================================
-echo   1. server         - Recommended: 128k ctx, -ncmoe 6, -ub 512, --kv-compression light, -cti q8_0, %SPEC_DESC%
+echo   1. server         - Recommended: 128k ctx, -ncmoe 6, -ub 512, --kv-compression light, --kv-dynamic, -cti q8_0, %SPEC_DESC%
 echo   2. server-tight   - Tight VRAM: same as above with -ncmoe 15 (minimal desktop apps)
 echo   3. server-safe    - Long OpenCode (32k-128k): -ncmoe 17, -ub 512, -cti q8_0 (fits 16GB VRAM)
 echo   4. server-256k    - Ultra-long 256k ctx: -ncmoe 14, -ub 512, -cti q8_0, --kv-offload-sparse
@@ -65,7 +65,7 @@ exit /b 1
 
 :server
 echo.
-echo [INFO] Starting llama-server (128k ctx, -np 1, -ncmoe 6, -ub 512, --kv-compression light, -cti q8_0, %SPEC_DESC%)...
+echo [INFO] Starting llama-server (128k ctx, -np 1, -ncmoe 6, -ub 512, --kv-compression light, --kv-dynamic, -cti q8_0, %SPEC_DESC%)...
 echo [INFO] Server URL: http://127.0.0.1:9090
 "%BIN%\llama-server.exe" ^
     -m "%MODEL%" ^

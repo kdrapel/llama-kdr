@@ -120,6 +120,22 @@ public:
         reset();
     }
 
+    void grow(uint32_t new_n) {
+        if (new_n <= pos.size()) {
+            return;
+        }
+        pos.resize(new_n, -1);
+        ext.resize(new_n);
+        shift.resize(new_n, 0);
+        seq.resize(new_n);
+
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (!seq_bits[s].empty()) {
+                seq_bits[s].resize((new_n + 63)/64, 0);
+            }
+        }
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

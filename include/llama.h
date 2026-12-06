@@ -435,6 +435,7 @@ extern "C" {
                                 // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                                 // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool kv_offload_sparse; // store sparse-attention main KV in zero-copy host-mapped memory while keeping indexer/recurrent state on GPU [EXPERIMENTAL]
+        bool kv_dynamic;        // allocate KV cache dynamically in chunks up to n_ctx and shrink on reset
 
         enum llama_kv_compression_level kv_compression_level; // ResidualKV / DeltaKV compression preset
         int32_t                         kv_ref_stride;        // anchor stride for ResidualKV (0 = preset default)

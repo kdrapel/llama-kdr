@@ -137,6 +137,18 @@ public:
 
     bool get_can_shift() const override;
 
+    uint64_t get_generation() const override { return generation; }
+
+    void enable_dynamic(uint32_t init_size, uint32_t step_size, uint32_t max_size, bool managed_externally = false);
+    bool can_grow() const;
+    bool can_shrink() const;
+    bool is_empty() const;
+    uint32_t calc_grow_size(uint32_t min_cells) const;
+    bool resize_kv(uint32_t new_kv_size);
+    bool grow_to_fit(uint32_t min_cells);
+    void try_shrink();
+    uint32_t get_kv_size_init() const { return kv_size_init; }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -330,6 +342,13 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // dynamic KV sizing (0 = disabled)
+    uint32_t kv_size_init       = 0;
+    uint32_t kv_size_step       = 0;
+    uint32_t kv_size_max        = 0;
+    bool     dynamic_external   = false;
+    uint64_t generation         = 0;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

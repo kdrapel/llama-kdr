@@ -60,6 +60,8 @@ public:
 
     bool get_can_shift() const override;
 
+    uint64_t get_generation() const override { return mem_attn->get_generation(); }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;

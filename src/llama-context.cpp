@@ -210,6 +210,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.kv_offload_sparse       = params.kv_offload_sparse;
+    cparams.kv_dynamic              = params.kv_dynamic;
     cparams.kv_compression_level    = params.kv_compression_level;
     cparams.kv_ref_stride           = params.kv_ref_stride;
     cparams.kv_residual_bits        = params.kv_residual_bits;
@@ -543,6 +544,7 @@ llama_context::llama_context(
             /*.type_idx             =*/ params.type_idx,
             /*.swa_full             =*/ params.swa_full,
             /*.kv_offload_sparse    =*/ params.kv_offload_sparse,
+            /*.kv_dynamic           =*/ params.kv_dynamic,
             /*.kv_compression_level =*/ cparams.kv_compression_level,
             /*.kv_ref_stride        =*/ cparams.kv_ref_stride,
             /*.kv_residual_bits     =*/ cparams.kv_residual_bits,
@@ -1857,6 +1859,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+
+    if (memory) {
+        const uint64_t mem_gen = memory->get_generation();
+        if (mem_gen != mem_gen_prev) {
+            gf_res_prev_active = nullptr;
+            mem_gen_prev = mem_gen;
+            sched_reserve();
+        }
+    }
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -4517,6 +4528,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.kv_offload_sparse           =*/ false,
+        /*.kv_dynamic                  =*/ false,
         /*.kv_compression_level        =*/ LLAMA_KV_COMPRESSION_NONE,
         /*.kv_ref_stride               =*/ 0,
         /*.kv_residual_bits            =*/ 0,

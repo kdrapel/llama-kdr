@@ -122,6 +122,20 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
         // prepare the attention cache
         auto heads_attn = get_mem_attn()->prepare(ubatches);
+        if (heads_attn.empty() && get_mem_attn()->can_grow()) {
+            uint32_t needed = 0;
+            for (uint32_t s = 0; s < get_mem_attn()->get_n_stream(); ++s) {
+                needed = std::max(needed, get_mem_attn()->get_cells(s).used_max_p1());
+            }
+            needed += balloc.get_n_tokens();
+            const uint32_t next_size = get_mem_attn()->calc_grow_size(needed);
+            if (next_size > get_mem_attn()->get_size() && get_mem_attn()->resize_kv(next_size)) {
+                if (mem_idx) {
+                    mem_idx->resize_kv(next_size);
+                }
+                heads_attn = get_mem_attn()->prepare(ubatches);
+            }
+        }
         if (heads_attn.empty()) {
             LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
@@ -148,12 +162,26 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
 }
 
+void llama_memory_hybrid_idx::enable_dynamic(uint32_t init_size, uint32_t step_size, uint32_t max_size) {
+    get_mem_attn()->enable_dynamic(init_size, step_size, max_size, true);
+    if (mem_idx) {
+        mem_idx->enable_dynamic(init_size, step_size, max_size, true);
+    }
+}
+
 void llama_memory_hybrid_idx::clear(bool data) {
     llama_memory_hybrid::clear(data);
 
     if (mem_idx) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
+    }
+
+    if (get_mem_attn()->can_shrink()) {
+        get_mem_attn()->try_shrink();
+        if (mem_idx) {
+            mem_idx->try_shrink();
+        }
     }
 }
 
@@ -196,7 +224,14 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         mem_idx_stale_set(seq_id, stale);
     }
 
-    return get_mem_attn()->seq_rm(seq_id, p0, p1);
+    const bool ok = get_mem_attn()->seq_rm(seq_id, p0, p1);
+    if (ok && get_mem_attn()->can_shrink()) {
+        get_mem_attn()->try_shrink();
+        if (mem_idx) {
+            mem_idx->try_shrink();
+        }
+    }
+    return ok;
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -281,6 +316,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {
+            if (mem_idx->get_size() != get_mem_attn()->get_size()) {
+                mem_idx->resize_kv(get_mem_attn()->get_size());
+            }
             mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {

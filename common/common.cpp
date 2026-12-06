@@ -1771,6 +1771,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.cb_eval_user_data = params.cb_eval_user_data;
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.kv_offload_sparse    = params.kv_offload_sparse;
+    cparams.kv_dynamic           = params.kv_dynamic;
     cparams.kv_compression_level = params.kv_compression_level;
     cparams.kv_ref_stride        = params.kv_ref_stride;
     cparams.kv_residual_bits     = params.kv_residual_bits;

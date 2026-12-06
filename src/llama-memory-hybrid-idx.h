@@ -81,6 +81,8 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    void enable_dynamic(uint32_t init_size, uint32_t step_size, uint32_t max_size);
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 

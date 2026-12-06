@@ -3510,14 +3510,37 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        uint32_t dyn_init = cparams.n_ctx_seq;
+                        uint32_t dyn_step = 16384;
+                        bool use_dyn = false;
+                        if (params.kv_dynamic && cparams.flash_attn && !params.kv_offload_sparse && !params.no_alloc && cparams.n_ctx_seq > 16384) {
+                            switch (params.kv_compression_level) {
+                                case LLAMA_KV_COMPRESSION_LIGHT:
+                                    dyn_init = 32768;
+                                    dyn_step = 16384;
+                                    break;
+                                case LLAMA_KV_COMPRESSION_MEDIUM:
+                                case LLAMA_KV_COMPRESSION_AGGRESSIVE:
+                                    dyn_init = 32768;
+                                    dyn_step = 32768;
+                                    break;
+                                default:
+                                    dyn_init = 16384;
+                                    dyn_step = 16384;
+                                    break;
+                            }
+                            dyn_init = std::min(dyn_init, cparams.n_ctx_seq);
+                            use_dyn = (dyn_init < cparams.n_ctx_seq);
+                        }
+
                         // sparse attention over a per-token indexer cache, in its own memory type
-                        res = new llama_memory_hybrid_idx(
+                        auto * mem_hyb_idx = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ use_dyn ? dyn_init : cparams.n_ctx_seq,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3533,6 +3556,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_idx        */ std::move(filter_idx),
                             /* type_idx          */ params.type_idx,
                             /* offload_mapped    */ params.kv_offload_sparse);
+                        if (use_dyn) {
+                            mem_hyb_idx->enable_dynamic(dyn_init, dyn_step, cparams.n_ctx_seq);
+                            LLAMA_LOG_INFO("%s: dynamic KV enabled: init=%u, step=%u, max=%u\n",
+                                    __func__, dyn_init, dyn_step, cparams.n_ctx_seq);
+                        }
+                        res = mem_hyb_idx;
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

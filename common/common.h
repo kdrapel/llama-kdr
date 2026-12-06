@@ -361,6 +361,7 @@ struct common_params_speculative_draft {
     llama_context * ctx_dft = nullptr;
 
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
+    int32_t n_ctx        = 0;  // draft model context size (0 - match target context)
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
 
@@ -608,6 +609,7 @@ struct common_params {
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
     bool kv_offload_sparse = false; // store sparse-attention main KV in zero-copy host-mapped memory
+    bool kv_dynamic        = false; // grow KV cache dynamically in chunks up to n_ctx and shrink on reset
     enum llama_kv_compression_level kv_compression_level = LLAMA_KV_COMPRESSION_NONE;
     int32_t                         kv_ref_stride        = 0;
     int32_t                         kv_residual_bits     = 0;

@@ -2423,6 +2423,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD_SPARSE"));
     add_opt(common_arg(
+        {"--kv-dynamic"},
+        {"--no-kv-dynamic"},
+        string_format("grow KV cache dynamically in chunks up to context size and shrink on reset (default: %s)", params.kv_dynamic ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_dynamic = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DYNAMIC"));
+    add_opt(common_arg(
         {"--kv-compression"}, "LEVEL",
         "ResidualKV / DeltaKV compression preset: none, light, medium, aggressive (default: none)",
         [](common_params & params, const std::string & value) {
@@ -4373,6 +4381,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_FEATURE_SOURCE"));
+    add_opt(common_arg(
+        {"--spec-draft-n-ctx"}, "N",
+        string_format("context size for the draft model, 0 = match target context (default: %d)",
+                      params.speculative.draft.n_ctx),
+        [](common_params & params, int value) {
+            params.speculative.draft.n_ctx = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CTX"));
     add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
         string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "

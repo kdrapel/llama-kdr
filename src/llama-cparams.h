@@ -52,6 +52,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_offload_sparse;  // store sparse-attention main KV in zero-copy host-mapped memory
+    bool kv_dynamic;         // allocate KV cache dynamically in chunks up to n_ctx_seq
     enum llama_kv_compression_level kv_compression_level;
     int32_t                         kv_ref_stride;
     int32_t                         kv_residual_bits;

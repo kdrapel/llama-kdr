@@ -27,6 +27,9 @@ struct llama_memory_params {
     // keep sparse-attention main KV in zero-copy host-mapped memory
     bool kv_offload_sparse;
 
+    // grow KV cache dynamically in chunks up to n_ctx_seq and shrink on clear
+    bool kv_dynamic;
+
     // ResidualKV / DeltaKV compression settings
     llama_kv_compression_level kv_compression_level;
     int32_t                    kv_ref_stride;
@@ -140,6 +143,9 @@ struct llama_memory_i {
 
     // getters
     virtual bool get_can_shift() const = 0;
+
+    // bumped whenever underlying tensor buffers are reallocated (e.g. dynamic KV resize)
+    virtual uint64_t get_generation() const { return 0; }
 
     //
     // ops
