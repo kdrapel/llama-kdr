@@ -2645,6 +2645,284 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+static __global__ void gdn_decay_f32_kernel(
+        const float * __restrict__ alpha,
+        const float * __restrict__ dt,
+        const float * __restrict__ a,
+        float * __restrict__ dst,
+        int64_t ne0,
+        int64_t ne) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne) {
+        return;
+    }
+    const int64_t i0 = idx % ne0;
+    const float x = alpha[idx] + dt[i0];
+    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+    dst[idx] = sp * a[i0];
+}
+
+// fuse ADD(alpha, ssm_dt) -> SOFTPLUS -> MUL(..., ssm_a)
+static int ggml_cuda_try_fuse_gdn_decay(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op ops[3] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+    const int out = i + 2;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1)) {
+        return 0;
+    }
+    ggml_tensor * add_t = cgraph->nodes[i + 0];
+    ggml_tensor * sp_t  = cgraph->nodes[i + 1];
+    ggml_tensor * mul_t = cgraph->nodes[i + 2];
+
+    if (ggml_get_unary_op(sp_t) != GGML_UNARY_OP_SOFTPLUS) {
+        return 0;
+    }
+    if (sp_t->src[0] != add_t || mul_t->src[0] != sp_t) {
+        return 0;
+    }
+    const ggml_tensor * alpha = add_t->src[0];
+    const ggml_tensor * dt    = add_t->src[1];
+    const ggml_tensor * a     = mul_t->src[1];
+
+    if (alpha->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || mul_t->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_is_contiguous(alpha) || !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || !ggml_is_contiguous(mul_t)) {
+        return 0;
+    }
+    if (!ggml_are_same_shape(alpha, mul_t)) {
+        return 0;
+    }
+    if (dt->ne[0] != alpha->ne[0] || dt->ne[1] != 1 || dt->ne[2] != 1 || dt->ne[3] != 1 ||
+        a->ne[0]  != alpha->ne[0] || a->ne[1]  != 1 || a->ne[2]  != 1 || a->ne[3]  != 1) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1)) {
+        return 0;
+    }
+
+    const int64_t ne = ggml_nelements(mul_t);
+    const int block = 256;
+    const int grid  = (int) ((ne + block - 1) / block);
+    gdn_decay_f32_kernel<<<grid, block, 0, cuda_ctx->stream()>>>(
+        (const float *) alpha->data,
+        (const float *) dt->data,
+        (const float *) a->data,
+        (float *) mul_t->data,
+        alpha->ne[0],
+        ne);
+    return 2;
+}
+
+static __global__ void shexp_sigmoid_mul_add_f32_kernel(
+        const float * __restrict__ moe_out,
+        const float * __restrict__ shexp,
+        const float * __restrict__ gate_in,
+        float * __restrict__ dst,
+        int64_t ne0,
+        int64_t ne) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne) {
+        return;
+    }
+    const int64_t row = idx / ne0;
+    const float g = 1.0f / (1.0f + expf(-gate_in[row]));
+    dst[idx] = moe_out[idx] + shexp[idx] * g;
+}
+
+// fuse SIGMOID(gate) -> MUL(shexp, gate) -> ADD(moe_out, shexp_gated)
+static int ggml_cuda_try_fuse_shexp_combine(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op ops[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    const int out = i + 2;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1)) {
+        return 0;
+    }
+    ggml_tensor * sig_t = cgraph->nodes[i + 0];
+    ggml_tensor * mul_t = cgraph->nodes[i + 1];
+    ggml_tensor * add_t = cgraph->nodes[i + 2];
+
+    if (ggml_get_unary_op(sig_t) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    const ggml_tensor * shexp = nullptr;
+    if (mul_t->src[1] == sig_t) {
+        shexp = mul_t->src[0];
+    } else if (mul_t->src[0] == sig_t) {
+        shexp = mul_t->src[1];
+    } else {
+        return 0;
+    }
+    const ggml_tensor * moe_out = nullptr;
+    if (add_t->src[1] == mul_t) {
+        moe_out = add_t->src[0];
+    } else if (add_t->src[0] == mul_t) {
+        moe_out = add_t->src[1];
+    } else {
+        return 0;
+    }
+    const ggml_tensor * gate_in = sig_t->src[0];
+
+    if (gate_in->type != GGML_TYPE_F32 || shexp->type != GGML_TYPE_F32 || moe_out->type != GGML_TYPE_F32 || add_t->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_is_contiguous(gate_in) || !ggml_is_contiguous(shexp) || !ggml_is_contiguous(moe_out) || !ggml_is_contiguous(add_t)) {
+        return 0;
+    }
+    if (!ggml_are_same_shape(shexp, moe_out) || !ggml_are_same_shape(shexp, add_t)) {
+        return 0;
+    }
+    if (gate_in->ne[0] != 1 || gate_in->ne[1] != shexp->ne[1] || gate_in->ne[2] != shexp->ne[2] || gate_in->ne[3] != shexp->ne[3]) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1)) {
+        return 0;
+    }
+
+    const int64_t ne = ggml_nelements(add_t);
+    const int block = 256;
+    const int grid  = (int) ((ne + block - 1) / block);
+    shexp_sigmoid_mul_add_f32_kernel<<<grid, block, 0, cuda_ctx->stream()>>>(
+        (const float *) moe_out->data,
+        (const float *) shexp->data,
+        (const float *) gate_in->data,
+        (float *) add_t->data,
+        shexp->ne[0],
+        ne);
+    return 2;
+}
+
+static __global__ void ple_gate_f32_kernel(
+        const float * __restrict__ s_in,
+        float * __restrict__ dst,
+        float scale,
+        float cmin,
+        float cmax,
+        int64_t ne) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne) {
+        return;
+    }
+    const float x   = s_in[idx] * scale;
+    const float sgn = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+    const float c   = fminf(fmaxf(fabsf(x), cmin), cmax);
+    dst[idx] = 1.0f / (1.0f + expf(-(sgn * sqrtf(c))));
+}
+
+// fuse SCALE -> SGN / (ABS -> CLAMP -> SQRT) -> MUL -> SIGMOID (7 ops -> 1)
+static int ggml_cuda_try_fuse_ple_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 6 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op ops[7] = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_CLAMP,
+        GGML_OP_SQRT, GGML_OP_MUL, GGML_OP_UNARY
+    };
+    const int out = i + 6;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 7, ops, &out, 1)) {
+        return 0;
+    }
+    ggml_tensor * sc_t  = cgraph->nodes[i + 0];
+    ggml_tensor * sgn_t = cgraph->nodes[i + 1];
+    ggml_tensor * abs_t = cgraph->nodes[i + 2];
+    ggml_tensor * clm_t = cgraph->nodes[i + 3];
+    ggml_tensor * sqr_t = cgraph->nodes[i + 4];
+    ggml_tensor * mul_t = cgraph->nodes[i + 5];
+    ggml_tensor * sig_t = cgraph->nodes[i + 6];
+
+    if (ggml_get_unary_op(sgn_t) != GGML_UNARY_OP_SGN ||
+        ggml_get_unary_op(abs_t) != GGML_UNARY_OP_ABS ||
+        ggml_get_unary_op(sig_t) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    if (ggml_get_op_params_f32(sc_t, 1) != 0.0f) {
+        return 0;
+    }
+    if (sgn_t->src[0] != sc_t || abs_t->src[0] != sc_t ||
+        clm_t->src[0] != abs_t || sqr_t->src[0] != clm_t ||
+        mul_t->src[0] != sgn_t || mul_t->src[1] != sqr_t ||
+        sig_t->src[0] != mul_t) {
+        return 0;
+    }
+    const ggml_tensor * s_in = sc_t->src[0];
+    if (s_in->type != GGML_TYPE_F32 || sig_t->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(s_in) || !ggml_is_contiguous(sig_t) ||
+        !ggml_are_same_shape(s_in, sig_t)) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 7, &out, 1)) {
+        return 0;
+    }
+
+    const float scale = ggml_get_op_params_f32(sc_t, 0);
+    const float cmin  = ggml_get_op_params_f32(clm_t, 0);
+    const float cmax  = ggml_get_op_params_f32(clm_t, 1);
+    const int64_t ne  = ggml_nelements(sig_t);
+    const int block   = 256;
+    const int grid    = (int) ((ne + block - 1) / block);
+    ple_gate_f32_kernel<<<grid, block, 0, cuda_ctx->stream()>>>(
+        (const float *) s_in->data,
+        (float *) sig_t->data,
+        scale, cmin, cmax, ne);
+    return 6;
+}
+
+static __global__ void scale_silu_f32_kernel(
+        const float * __restrict__ src,
+        float * __restrict__ dst,
+        float scale,
+        int64_t ne) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ne) {
+        return;
+    }
+    const float x = src[idx] * scale;
+    dst[idx] = x / (1.0f + expf(-x));
+}
+
+// fuse SCALE -> SILU (used 80x/step in qwen4exp build_hc_mix)
+static int ggml_cuda_try_fuse_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op ops[2] = { GGML_OP_SCALE, GGML_OP_UNARY };
+    const int out = i + 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 2, ops, &out, 1)) {
+        return 0;
+    }
+    ggml_tensor * sc_t   = cgraph->nodes[i + 0];
+    ggml_tensor * silu_t = cgraph->nodes[i + 1];
+    if (ggml_get_unary_op(silu_t) != GGML_UNARY_OP_SILU || silu_t->src[0] != sc_t) {
+        return 0;
+    }
+    if (ggml_get_op_params_f32(sc_t, 1) != 0.0f) {
+        return 0;
+    }
+    const ggml_tensor * src = sc_t->src[0];
+    if (src->type != GGML_TYPE_F32 || silu_t->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(silu_t) ||
+        !ggml_are_same_shape(src, silu_t)) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out, 1)) {
+        return 0;
+    }
+
+    const float scale = ggml_get_op_params_f32(sc_t, 0);
+    const int64_t ne  = ggml_nelements(silu_t);
+    const int block   = 256;
+    const int grid    = (int) ((ne + block - 1) / block);
+    scale_silu_f32_kernel<<<grid, block, 0, cuda_ctx->stream()>>>(
+        (const float *) src->data,
+        (float *) silu_t->data,
+        scale, ne);
+    return 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2652,6 +2930,27 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_ple_gate(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_scale_silu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_ADD) {
+        if (int n = ggml_cuda_try_fuse_gdn_decay(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_UNARY) {
+        if (int n = ggml_cuda_try_fuse_shexp_combine(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
