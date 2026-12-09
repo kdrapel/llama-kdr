@@ -209,6 +209,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
+    res->t_logits  = nullptr; // selector already consumed logits on GPU; skip D2H copy
     ggml_build_forward_expand(g.gf, packed);
 }
 
