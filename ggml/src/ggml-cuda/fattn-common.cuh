@@ -1467,7 +1467,6 @@ void launch_fattn(
         }
         kv_rows_for_kernel = nullptr;
     }
-
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
@@ -1556,6 +1555,7 @@ void launch_fattn(
     GGML_ASSERT(nb21 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
+
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
