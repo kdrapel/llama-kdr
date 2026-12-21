@@ -138,25 +138,43 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    const int64_t n_vocab = res->t_logits->ne[0];
+    const int64_t n_active_pos = block_size > 1 ? block_size - 1 : block_size;
+    ggml_tensor * logits_active = res->t_logits;
+    if (block_size > 1) {
+        if (n_blocks == 1) {
+            logits_active = ggml_view_2d(ctx0, res->t_logits, n_vocab, n_active_pos,
+                    res->t_logits->nb[1], res->t_logits->nb[1]);
+        } else {
+            ggml_tensor * logits_blk = ggml_reshape_3d(ctx0, res->t_logits, n_vocab, tokens_per_block, n_blocks);
+            logits_active = ggml_reshape_2d(ctx0,
+                    ggml_cont(ctx0, ggml_view_3d(ctx0, logits_blk, n_vocab, n_active_pos, n_blocks,
+                            logits_blk->nb[1], logits_blk->nb[2], logits_blk->nb[1])),
+                    n_vocab, n_active_pos * n_blocks);
+        }
+    }
+    const int64_t n_active_tok = n_active_pos * n_blocks;
+    const int64_t cand_pos_off = block_size > 1 ? 1 : 0;
+
+    ggml_tensor * candidates  = ggml_top_k(ctx0, logits_active, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_active, 1, n_vocab, n_active_tok);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_active_tok);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
-    // Everything below indexes [.., tokens_per_block, n_blocks]: the block
-    // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
+    // Everything below indexes [.., n_active_pos, n_blocks] for cand/unary and
+    // [.., tokens_per_block, n_blocks] for gate.
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, n_active_pos, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, n_active_pos, n_blocks);
     ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
-                    cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
+                    cand_blk->nb[1], cand_blk->nb[2], (beg_pos - cand_pos_off) * cand_blk->nb[1]));
         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
-                    unary_blk->nb[1], unary_blk->nb[2], beg_pos * unary_blk->nb[1]));
+                    unary_blk->nb[1], unary_blk->nb[2], (beg_pos - cand_pos_off) * unary_blk->nb[1]));
         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
                     gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
 
@@ -201,7 +219,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     if (block_size > 2) {
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                        cand_blk->nb[1], cand_blk->nb[2], (1 - cand_pos_off) * cand_blk->nb[1])),
                 top_k * (block_size - 2) * n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
     }

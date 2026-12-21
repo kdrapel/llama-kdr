@@ -1455,13 +1455,13 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x
 
 // IQ2_S has a 4-bit scale per 16 values (one WMMA per half of a sub-block).
 template <bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x, const int4 * y, float (&sum)[8]) {
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x, const int4 * y, float (&sum)[8], const uint64_t * grid) {
     const block_iq2_s * bx = (const block_iq2_s *) x;
     const float d = 0.125f * __half2float(bx->d);
 
-    auto decode_group = [](const uint32_t qs_packed, const int qh, const uint32_t signs_packed_32, const int l, int & grid_l, int & grid_h) {
+    auto decode_group = [grid](const uint32_t qs_packed, const int qh, const uint32_t signs_packed_32, const int l, int & grid_l, int & grid_h) {
         const uint32_t q_byte = (qs_packed >> (8*l)) & 0xFF;
-        const int * grid_pos = (const int *)(iq2s_grid + (q_byte | ((qh << (8 - 2*l)) & 0x300)));
+        const int * grid_pos = (const int *)(grid + (q_byte | ((qh << (8 - 2*l)) & 0x300)));
         const uint32_t sb = (signs_packed_32 >> (8*l)) & 0xFF;
         const int signs0 = __vcmpne4(((sb & 0x03) << 7) | ((sb & 0x0C) << 21), 0);
         const int signs1 = __vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17), 0);
@@ -1487,7 +1487,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x
             const uint32_t sb_hi = bx->qs[QK_K/8 + 4*s + h + 2];
             int b_lo[2], b_hi[2];
             {
-                const int * gp = (const int *)(iq2s_grid + (q_lo | ((qh << (8 - 2*h)) & 0x300)));
+                const int * gp = (const int *)(grid + (q_lo | ((qh << (8 - 2*h)) & 0x300)));
 #if defined(GGML_USE_HIP)
                 b_lo[0] = ggml_hip_apply_iq_signs_4(gp[0], ggml_hip_iq_sign_bits_4(sb_lo * 0x01010101u));
                 b_lo[1] = ggml_hip_apply_iq_signs_4(gp[1], ggml_hip_iq_sign_bits_4((sb_lo >> 4) * 0x01010101u));
@@ -1500,7 +1500,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x
             }
             {
                 const int l = h + 2;
-                const int * gp = (const int *)(iq2s_grid + (q_hi | ((qh << (8 - 2*l)) & 0x300)));
+                const int * gp = (const int *)(grid + (q_hi | ((qh << (8 - 2*l)) & 0x300)));
 #if defined(GGML_USE_HIP)
                 b_hi[0] = ggml_hip_apply_iq_signs_4(gp[0], ggml_hip_iq_sign_bits_4(sb_hi * 0x01010101u));
                 b_hi[1] = ggml_hip_apply_iq_signs_4(gp[1], ggml_hip_iq_sign_bits_4((sb_hi >> 4) * 0x01010101u));
@@ -1536,11 +1536,11 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x
 }
 
 template <ggml_type type, bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid) {
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid, const uint64_t * grid_iq2s) {
     if constexpr (type == GGML_TYPE_Q4_0) {
         mmq_few_wmma_vec_dot_q4_0<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_IQ2_S) {
-        mmq_few_wmma_vec_dot_iq2_s<half>(x, y, sum);
+        mmq_few_wmma_vec_dot_iq2_s<half>(x, y, sum, grid_iq2s);
     } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
         mmq_few_wmma_vec_dot_iq3_xxs<half>(x, y, sum, grid);
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
@@ -1574,6 +1574,7 @@ static __global__ void mul_mat_q_few_wmma(
 
     extern __shared__ float buf_sum_mmq_few_wmma[];
     [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1)];
+    [[maybe_unused]] __shared__ uint64_t grid_iq2s_s[type == GGML_TYPE_IQ2_S ? 1024 : 1];
     if constexpr (type == GGML_TYPE_IQ3_XXS) {
         const int tid = threadIdx.y*warp_size + threadIdx.x;
         grid_s[tid]             = iq3xxs_grid[tid];
@@ -1585,6 +1586,13 @@ static __global__ void mul_mat_q_few_wmma(
         grid_s[tid + 128]       = iq3s_grid[tid + 128];
         grid_s[tid + 256]       = iq3s_grid[tid + 256];
         grid_s[tid + 384]       = iq3s_grid[tid + 384];
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 1024; k += nwarps*warp_size) {
+            grid_iq2s_s[k + tid] = iq2s_grid[k + tid];
+        }
         __syncthreads();
     }
 
@@ -1601,7 +1609,7 @@ static __global__ void mul_mat_q_few_wmma(
 
     float sum[8] = {0.0f};
     for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum, grid_s);
+        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum, grid_s, grid_iq2s_s);
     }
 
     // reduce the sums over the warps

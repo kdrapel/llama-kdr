@@ -807,6 +807,21 @@ static __global__ void mul_mat_vec_q(
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
+#if defined(GGML_USE_HIP)
+    [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1)];
+    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        for (int k = tid; k < 256; k += nwarps*warp_size) {
+            grid_s[k] = iq3xxs_grid[k];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        for (int k = tid; k < 512; k += nwarps*warp_size) {
+            grid_s[k] = iq3s_grid[k];
+        }
+        __syncthreads();
+    }
+#endif // defined(GGML_USE_HIP)
+
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
     if (shared_expert) {
@@ -963,8 +978,21 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+#if defined(GGML_USE_HIP)
+                if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                    tmp[j][i] += vec_dot_iq3_xxs_q8_1_grid(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, grid_s);
+                } else if constexpr (type == GGML_TYPE_IQ3_S) {
+                    tmp[j][i] += vec_dot_iq3_s_q8_1_grid(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, grid_s);
+                } else {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                }
+#else
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+#endif // defined(GGML_USE_HIP)
                 if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
