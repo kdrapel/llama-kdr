@@ -1285,16 +1285,16 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q4_0(const char * x,
 
 // IQ3_XXS has a 4-bit scale per 32 values and a 256-entry 4-value grid.
 template <bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char * x, const int4 * y, float (&sum)[8]) {
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid) {
     const block_iq3_xxs * bx = (const block_iq3_xxs *) x;
     const float d = 0.25f * __half2float(bx->d);
 
-    auto decode_group = [](const int2 q3_packed, const uint32_t aux32, const int l, int & grid_l, int & grid_h) {
+    auto decode_group = [grid](const int2 q3_packed, const uint32_t aux32, const int l, int & grid_l, int & grid_h) {
         const uint32_t q3_word  = (uint32_t) (l < 2 ? q3_packed.x : q3_packed.y);
         const int      q3_shift = 16 * (l & 1);
         const int2 grid_pos = make_int2(
-                iq3xxs_grid[(q3_word >> q3_shift) & 0xFF],
-                iq3xxs_grid[(q3_word >> (q3_shift + 8)) & 0xFF]);
+                grid[(q3_word >> q3_shift) & 0xFF],
+                grid[(q3_word >> (q3_shift + 8)) & 0xFF]);
         const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
@@ -1317,7 +1317,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char *
             const uint32_t q_hi = qs16[4*s + h + 2];
             int b_lo[2], b_hi[2];
             {
-                const int2 gp = make_int2(iq3xxs_grid[q_lo & 0xFF], iq3xxs_grid[q_lo >> 8]);
+                const int2 gp = make_int2(grid[q_lo & 0xFF], grid[q_lo >> 8]);
                 const uint32_t signs = unpack_ksigns(aux32 >> (7*h));
 #if defined(GGML_USE_HIP)
                 b_lo[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(signs));
@@ -1330,7 +1330,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char *
 #endif
             }
             {
-                const int2 gp = make_int2(iq3xxs_grid[q_hi & 0xFF], iq3xxs_grid[q_hi >> 8]);
+                const int2 gp = make_int2(grid[q_hi & 0xFF], grid[q_hi >> 8]);
                 const uint32_t signs = unpack_ksigns(aux32 >> (7*(h + 2)));
 #if defined(GGML_USE_HIP)
                 b_hi[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(signs));
@@ -1367,16 +1367,16 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char *
 
 // IQ3_S has a 4-bit scale per 32 values and a 512-entry 4-value grid.
 template <bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x, const int4 * y, float (&sum)[8]) {
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid) {
     const block_iq3_s * bx = (const block_iq3_s *) x;
     const float d = __half2float(bx->d);
 
-    auto decode_group = [](const int2 qs_packed, const int qh, const uint32_t signs_packed_32, const int l, int & grid_l, int & grid_h) {
+    auto decode_group = [grid](const int2 qs_packed, const int qh, const uint32_t signs_packed_32, const int l, int & grid_l, int & grid_h) {
         const uint32_t qs_word  = (uint32_t) (l < 2 ? qs_packed.x : qs_packed.y);
         const int      qs_shift = 16 * (l & 1);
         const int2 grid_pos = make_int2(
-                iq3s_grid[((qs_word >> qs_shift) & 0xFF) | ((qh << (8 - 2*l)) & 0x100)],
-                iq3s_grid[((qs_word >> (qs_shift + 8)) & 0xFF) | ((qh << (7 - 2*l)) & 0x100)]);
+                grid[((qs_word >> qs_shift) & 0xFF) | ((qh << (8 - 2*l)) & 0x100)],
+                grid[((qs_word >> (qs_shift + 8)) & 0xFF) | ((qh << (7 - 2*l)) & 0x100)]);
         const uint32_t sb = (signs_packed_32 >> (8*l)) & 0xFF;
         const int signs0 = __vcmpne4(((sb & 0x03) << 7) | ((sb & 0x0C) << 21), 0);
         const int signs1 = __vcmpne4(((sb & 0x30) << 3) | ((sb & 0xC0) << 17), 0);
@@ -1402,8 +1402,8 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x
             int b_lo[2], b_hi[2];
             {
                 const int2 gp = make_int2(
-                        iq3s_grid[(q_lo & 0xFF) | ((qh << (8 - 2*h)) & 0x100)],
-                        iq3s_grid[(q_lo >> 8)   | ((qh << (7 - 2*h)) & 0x100)]);
+                        grid[(q_lo & 0xFF) | ((qh << (8 - 2*h)) & 0x100)],
+                        grid[(q_lo >> 8)   | ((qh << (7 - 2*h)) & 0x100)]);
 #if defined(GGML_USE_HIP)
                 b_lo[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(sb_lo * 0x01010101u));
                 b_lo[1] = ggml_hip_apply_iq_signs_4(gp.y, ggml_hip_iq_sign_bits_4((sb_lo >> 4) * 0x01010101u));
@@ -1417,8 +1417,8 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x
             {
                 const int l = h + 2;
                 const int2 gp = make_int2(
-                        iq3s_grid[(q_hi & 0xFF) | ((qh << (8 - 2*l)) & 0x100)],
-                        iq3s_grid[(q_hi >> 8)   | ((qh << (7 - 2*l)) & 0x100)]);
+                        grid[(q_hi & 0xFF) | ((qh << (8 - 2*l)) & 0x100)],
+                        grid[(q_hi >> 8)   | ((qh << (7 - 2*l)) & 0x100)]);
 #if defined(GGML_USE_HIP)
                 b_hi[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(sb_hi * 0x01010101u));
                 b_hi[1] = ggml_hip_apply_iq_signs_4(gp.y, ggml_hip_iq_sign_bits_4((sb_hi >> 4) * 0x01010101u));
@@ -1536,15 +1536,15 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x
 }
 
 template <ggml_type type, bool half>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8]) {
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid) {
     if constexpr (type == GGML_TYPE_Q4_0) {
         mmq_few_wmma_vec_dot_q4_0<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_IQ2_S) {
         mmq_few_wmma_vec_dot_iq2_s<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
-        mmq_few_wmma_vec_dot_iq3_xxs<half>(x, y, sum);
+        mmq_few_wmma_vec_dot_iq3_xxs<half>(x, y, sum, grid);
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
-        mmq_few_wmma_vec_dot_iq3_s<half>(x, y, sum);
+        mmq_few_wmma_vec_dot_iq3_s<half>(x, y, sum, grid);
     } else if constexpr (type == GGML_TYPE_IQ4_NL) {
         mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
@@ -1573,6 +1573,20 @@ static __global__ void mul_mat_q_few_wmma(
     static_assert(mmq_few_wmma_supported(type), "unsupported type");
 
     extern __shared__ float buf_sum_mmq_few_wmma[];
+    [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1)];
+    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        grid_s[tid]             = iq3xxs_grid[tid];
+        grid_s[tid + 128]       = iq3xxs_grid[tid + 128];
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        grid_s[tid]             = iq3s_grid[tid];
+        grid_s[tid + 128]       = iq3s_grid[tid + 128];
+        grid_s[tid + 256]       = iq3s_grid[tid + 256];
+        grid_s[tid + 384]       = iq3s_grid[tid + 384];
+        __syncthreads();
+    }
 
     const int row0        = blockIdx.x*MMQ_FEW_NROWS;
     const int channel_dst = blockIdx.y;
@@ -1587,7 +1601,7 @@ static __global__ void mul_mat_q_few_wmma(
 
     float sum[8] = {0.0f};
     for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum, grid_s);
     }
 
     // reduce the sums over the warps
