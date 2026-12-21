@@ -129,7 +129,6 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     if (!tokens) {
         return;
     }
@@ -138,22 +137,12 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
+    // the logits only cover the block positions after the anchor, see graph_dflash2
     const int64_t n_vocab = res->t_logits->ne[0];
     const int64_t n_active_pos = block_size > 1 ? block_size - 1 : block_size;
-    ggml_tensor * logits_active = res->t_logits;
-    if (block_size > 1) {
-        if (n_blocks == 1) {
-            logits_active = ggml_view_2d(ctx0, res->t_logits, n_vocab, n_active_pos,
-                    res->t_logits->nb[1], res->t_logits->nb[1]);
-        } else {
-            ggml_tensor * logits_blk = ggml_reshape_3d(ctx0, res->t_logits, n_vocab, tokens_per_block, n_blocks);
-            logits_active = ggml_reshape_2d(ctx0,
-                    ggml_cont(ctx0, ggml_view_3d(ctx0, logits_blk, n_vocab, n_active_pos, n_blocks,
-                            logits_blk->nb[1], logits_blk->nb[2], logits_blk->nb[1])),
-                    n_vocab, n_active_pos * n_blocks);
-        }
-    }
     const int64_t n_active_tok = n_active_pos * n_blocks;
+    GGML_ASSERT(res->t_logits->ne[1] == n_active_tok);
+    ggml_tensor * logits_active = res->t_logits;
     const int64_t cand_pos_off = block_size > 1 ? 1 : 0;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, logits_active, top_k);
@@ -240,7 +229,27 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
-    build_logits(cur);
+    // the anchor position of each block has no logits use, skip it in the lm head
+    const int64_t n_blocks         = ubatch.n_seqs_unq;
+    const int64_t tokens_per_block = n_tokens / std::max<int64_t>(n_blocks, 1);
+    const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+    ggml_tensor * cur_active       = cur;
+    if (inp_tokens && block_size > 1 && n_tokens % n_blocks == 0) {
+        if (n_blocks == 1) {
+            cur_active = ggml_view_2d(ctx0, cur, cur->ne[0], block_size - 1, cur->nb[1], cur->nb[1]);
+        } else {
+            ggml_tensor * cur_blk = ggml_reshape_3d(ctx0, cur, cur->ne[0], tokens_per_block, n_blocks);
+            cur_active = ggml_reshape_2d(ctx0,
+                    ggml_cont(ctx0, ggml_view_3d(ctx0, cur_blk, cur->ne[0], block_size - 1, n_blocks,
+                            cur_blk->nb[1], cur_blk->nb[2], cur_blk->nb[1])),
+                    cur->ne[0], (block_size - 1) * n_blocks);
+        }
+    }
+
+    build_logits(cur_active);
 
     build_dflash2_selector(*this, model, inp_tokens);
+
+    // DFlash2 reads the selector lattice from h_nextn and never the raw logits
+    res->t_logits = nullptr;
 }
