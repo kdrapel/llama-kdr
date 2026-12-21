@@ -1278,18 +1278,28 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_xxs(const char *
             {
                 const int2 gp = make_int2(iq3xxs_grid[q_lo & 0xFF], iq3xxs_grid[q_lo >> 8]);
                 const uint32_t signs = unpack_ksigns(aux32 >> (7*h));
+#if defined(GGML_USE_HIP)
+                b_lo[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(signs));
+                b_lo[1] = ggml_hip_apply_iq_signs_4(gp.y, ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
                 const int s0 = __vcmpne4(signs & 0x08040201, 0);
                 const int s1 = __vcmpne4(signs & 0x80402010, 0);
                 b_lo[0] = __vsub4(gp.x ^ s0, s0);
                 b_lo[1] = __vsub4(gp.y ^ s1, s1);
+#endif
             }
             {
                 const int2 gp = make_int2(iq3xxs_grid[q_hi & 0xFF], iq3xxs_grid[q_hi >> 8]);
                 const uint32_t signs = unpack_ksigns(aux32 >> (7*(h + 2)));
+#if defined(GGML_USE_HIP)
+                b_hi[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(signs));
+                b_hi[1] = ggml_hip_apply_iq_signs_4(gp.y, ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
                 const int s0 = __vcmpne4(signs & 0x08040201, 0);
                 const int s1 = __vcmpne4(signs & 0x80402010, 0);
                 b_hi[0] = __vsub4(gp.x ^ s0, s0);
                 b_hi[1] = __vsub4(gp.y ^ s1, s1);
+#endif
             }
             mmq_few_wmma(C, yf.qs[0], b_lo);
             mmq_few_wmma(C, yf.qs[1], b_hi);
@@ -1353,20 +1363,30 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x
                 const int2 gp = make_int2(
                         iq3s_grid[(q_lo & 0xFF) | ((qh << (8 - 2*h)) & 0x100)],
                         iq3s_grid[(q_lo >> 8)   | ((qh << (7 - 2*h)) & 0x100)]);
+#if defined(GGML_USE_HIP)
+                b_lo[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(sb_lo * 0x01010101u));
+                b_lo[1] = ggml_hip_apply_iq_signs_4(gp.y, ggml_hip_iq_sign_bits_4((sb_lo >> 4) * 0x01010101u));
+#else
                 const int s0 = __vcmpne4(((sb_lo & 0x03) << 7) | ((sb_lo & 0x0C) << 21), 0);
                 const int s1 = __vcmpne4(((sb_lo & 0x30) << 3) | ((sb_lo & 0xC0) << 17), 0);
                 b_lo[0] = __vsub4(gp.x ^ s0, s0);
                 b_lo[1] = __vsub4(gp.y ^ s1, s1);
+#endif
             }
             {
                 const int l = h + 2;
                 const int2 gp = make_int2(
                         iq3s_grid[(q_hi & 0xFF) | ((qh << (8 - 2*l)) & 0x100)],
                         iq3s_grid[(q_hi >> 8)   | ((qh << (7 - 2*l)) & 0x100)]);
+#if defined(GGML_USE_HIP)
+                b_hi[0] = ggml_hip_apply_iq_signs_4(gp.x, ggml_hip_iq_sign_bits_4(sb_hi * 0x01010101u));
+                b_hi[1] = ggml_hip_apply_iq_signs_4(gp.y, ggml_hip_iq_sign_bits_4((sb_hi >> 4) * 0x01010101u));
+#else
                 const int s0 = __vcmpne4(((sb_hi & 0x03) << 7) | ((sb_hi & 0x0C) << 21), 0);
                 const int s1 = __vcmpne4(((sb_hi & 0x30) << 3) | ((sb_hi & 0xC0) << 17), 0);
                 b_hi[0] = __vsub4(gp.x ^ s0, s0);
                 b_hi[1] = __vsub4(gp.y ^ s1, s1);
+#endif
             }
             mmq_few_wmma(C, yf.qs[0], b_lo);
             mmq_few_wmma(C, yf.qs[1], b_hi);
@@ -1427,18 +1447,28 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x
             int b_lo[2], b_hi[2];
             {
                 const int * gp = (const int *)(iq2s_grid + (q_lo | ((qh << (8 - 2*h)) & 0x300)));
+#if defined(GGML_USE_HIP)
+                b_lo[0] = ggml_hip_apply_iq_signs_4(gp[0], ggml_hip_iq_sign_bits_4(sb_lo * 0x01010101u));
+                b_lo[1] = ggml_hip_apply_iq_signs_4(gp[1], ggml_hip_iq_sign_bits_4((sb_lo >> 4) * 0x01010101u));
+#else
                 const int s0 = __vcmpne4(((sb_lo & 0x03) << 7) | ((sb_lo & 0x0C) << 21), 0);
                 const int s1 = __vcmpne4(((sb_lo & 0x30) << 3) | ((sb_lo & 0xC0) << 17), 0);
                 b_lo[0] = __vsub4(gp[0] ^ s0, s0);
                 b_lo[1] = __vsub4(gp[1] ^ s1, s1);
+#endif
             }
             {
                 const int l = h + 2;
                 const int * gp = (const int *)(iq2s_grid + (q_hi | ((qh << (8 - 2*l)) & 0x300)));
+#if defined(GGML_USE_HIP)
+                b_hi[0] = ggml_hip_apply_iq_signs_4(gp[0], ggml_hip_iq_sign_bits_4(sb_hi * 0x01010101u));
+                b_hi[1] = ggml_hip_apply_iq_signs_4(gp[1], ggml_hip_iq_sign_bits_4((sb_hi >> 4) * 0x01010101u));
+#else
                 const int s0 = __vcmpne4(((sb_hi & 0x03) << 7) | ((sb_hi & 0x0C) << 21), 0);
                 const int s1 = __vcmpne4(((sb_hi & 0x30) << 3) | ((sb_hi & 0xC0) << 17), 0);
                 b_hi[0] = __vsub4(gp[0] ^ s0, s0);
                 b_hi[1] = __vsub4(gp[1] ^ s1, s1);
+#endif
             }
             mmq_few_wmma(C_lo, yf.qs[0], b_lo);
             mmq_few_wmma(C_hi, yf.qs[1], b_hi);

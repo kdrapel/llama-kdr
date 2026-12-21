@@ -1406,8 +1406,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             //   bits 0..1: (grid_byte >> 4) maps {8, 25, 43} -> {0, 1, 2}
             //   bit  2:    sign bit (+4 selects lut_neg bytes 4..6 instead of lut_pos bytes 0..2)
             // Layout of idx0/idx1 (MSB..LSB): [0x0i3, 0x0i2, 0x0i1, 0x0i0]
+#ifdef GGML_USE_HIP
+            const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (ggml_hip_iq_sign_bits_4(signs) << 2);
+            const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (ggml_hip_iq_sign_bits_4(signs >> 4) << 2);
+#else
             const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x08040201u, 0) & 0x04040404u);
             const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x80402010u, 0) & 0x04040404u);
+#endif // GGML_USE_HIP
 
 #ifdef GGML_USE_HIP
             // ggml_hip_perm(hi, lo, sel) takes 1 selector byte per output byte directly (0..3 -> lut_pos, 4..7 -> lut_neg).
@@ -1556,8 +1561,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             //   bits 0..1: (grid_byte >> 4) maps {8, 25, 43} -> {0, 1, 2}
             //   bit  2:    sign bit (+4 selects lut_neg bytes 4..6 instead of lut_pos bytes 0..2)
             // Layout of idx0/idx1 (MSB..LSB): [0x0i3, 0x0i2, 0x0i1, 0x0i0]
+#ifdef GGML_USE_HIP
+            const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (ggml_hip_iq_sign_bits_4(signs) << 2);
+            const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (ggml_hip_iq_sign_bits_4(signs >> 4) << 2);
+#else
             const uint32_t idx0 = ((grid_pos.x >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x08040201u, 0) & 0x04040404u);
             const uint32_t idx1 = ((grid_pos.y >> 4) & 0x03030303u) | (__vcmpne4(signs & 0x80402010u, 0) & 0x04040404u);
+#endif // GGML_USE_HIP
 
 #ifdef GGML_USE_HIP
             // ggml_hip_perm(hi, lo, sel) takes 1 selector byte per output byte directly (0..3 -> lut_pos, 4..7 -> lut_neg).
@@ -1661,11 +1671,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
+#if defined(GGML_USE_HIP)
+            const int grid_l = ggml_hip_apply_iq_signs_4(grid_pos.x, ggml_hip_iq_sign_bits_4(signs));
+            const int grid_h = ggml_hip_apply_iq_signs_4(grid_pos.y, ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
 
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // defined(GGML_USE_HIP)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1732,11 +1747,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 
+#if defined(GGML_USE_HIP)
+            const uint32_t sb = signs_packed_8[l];
+            const int grid_l = ggml_hip_apply_iq_signs_4(grid_pos.x, ggml_hip_iq_sign_bits_4(sb * 0x01010101u));
+            const int grid_h = ggml_hip_apply_iq_signs_4(grid_pos.y, ggml_hip_iq_sign_bits_4((sb >> 4) * 0x01010101u));
+#else
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
 
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // defined(GGML_USE_HIP)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;

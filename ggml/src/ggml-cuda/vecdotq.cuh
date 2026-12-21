@@ -104,6 +104,18 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
+#if defined(GGML_USE_HIP)
+// Extract 4 sign bits (bit k -> byte k as 0x01 or 0x00) from a broadcast byte mask.
+static __device__ __forceinline__ uint32_t ggml_hip_iq_sign_bits_4(const uint32_t broadcast_signs) {
+    return (((broadcast_signs & 0x08040201u) + 0x7F7F7F7Fu) & 0x80808080u) >> 7;
+}
+
+// For positive grid bytes in [1, 127], (g ^ 0xFF) + 1 = -g never carries across bytes.
+static __device__ __forceinline__ int ggml_hip_apply_iq_signs_4(const uint32_t grid, const uint32_t s_bit) {
+    return (int) ((grid ^ (s_bit * 0xFFu)) + s_bit);
+}
+#endif // defined(GGML_USE_HIP)
+
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
 
@@ -1379,11 +1391,17 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
 
+#if defined(GGML_USE_HIP)
+        const uint32_t sb = signs_packed_8[l0/2];
+        const int grid_l = ggml_hip_apply_iq_signs_4(grid_pos[0], ggml_hip_iq_sign_bits_4(sb * 0x01010101u));
+        const int grid_h = ggml_hip_apply_iq_signs_4(grid_pos[1], ggml_hip_iq_sign_bits_4((sb >> 4) * 0x01010101u));
+#else
         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
 
         const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+#endif // defined(GGML_USE_HIP)
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
@@ -1420,6 +1438,11 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
         const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
 
+#if defined(GGML_USE_HIP)
+        const int grid_l = ggml_hip_apply_iq_signs_4(grid_pos.x, ggml_hip_iq_sign_bits_4(signs));
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+        const int grid_h = ggml_hip_apply_iq_signs_4(grid_pos.y, ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
 
@@ -1427,6 +1450,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // defined(GGML_USE_HIP)
 
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
@@ -1464,11 +1488,17 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
             iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 
+#if defined(GGML_USE_HIP)
+        const uint32_t sb = signs_packed_8[l0/2];
+        const int grid_l = ggml_hip_apply_iq_signs_4(grid_pos.x, ggml_hip_iq_sign_bits_4(sb * 0x01010101u));
+        const int grid_h = ggml_hip_apply_iq_signs_4(grid_pos.y, ggml_hip_iq_sign_bits_4((sb >> 4) * 0x01010101u));
+#else
         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
 
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // defined(GGML_USE_HIP)
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
