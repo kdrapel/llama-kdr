@@ -748,9 +748,36 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+static bool ggml_cuda_flash_attn_ext_mma_f16_can_use_q4_0(const int cc, const ggml_tensor * dst) {
+    if constexpr (!GGML_CUDA_FA_Q4_0_Q4_0) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    return GGML_CUDA_CC_IS_RDNA4(cc) &&
+        K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
+        K->ne[0] == 128 && V->ne[0] == 128 &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+        Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
+        mask && mask->ne[2] == 1 && max_bias == 0.0f &&
+        Q->ne[1] >= 8 && Q->ne[1] <= 16 && K->ne[1] >= 32768;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+    if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+        if (ggml_cuda_flash_attn_ext_mma_f16_can_use_q4_0(cc, dst)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+            return;
+        }
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -1203,8 +1230,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !ggml_cuda_flash_attn_ext_mma_f16_can_use_q4_0(ggml_cuda_info().devices[device].cc, dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
