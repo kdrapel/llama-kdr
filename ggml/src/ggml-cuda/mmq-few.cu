@@ -1117,6 +1117,61 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
     const int   mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
     const float2 dm       = __half22float2(bx->dm);
 
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    if constexpr (MMQ_FEW_WMMA_NE == 2) {
+        [[maybe_unused]] int qh0[2], qh1[2]; // Q5_K: bit s holds the high bit of sub-block s
+        if constexpr (type == GGML_TYPE_Q5_K) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                qh0[i] = get_int_b4(bx->qh, i0 + i);
+                qh1[i] = get_int_b4(bx->qh, i0 + 4 + i);
+            }
+        }
+
+        float sum_d[8] = {0.0f};
+        float sum_m[8] = {0.0f};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int qs0[2], qs1[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                qs0[i] = get_int_b4(bx->qs + 32*j, i0 + i);
+                qs1[i] = get_int_b4(bx->qs + 32*j, i0 + 4 + i);
+            }
+#pragma unroll
+            for (int s = 2*j; s < 2*j + 2; ++s) {
+                int b_lo[2], b_hi[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    b_lo[i] = (qs0[i] >> (4*(s % 2))) & 0x0F0F0F0F;
+                    b_hi[i] = (qs1[i] >> (4*(s % 2))) & 0x0F0F0F0F;
+                    if constexpr (type == GGML_TYPE_Q5_K) {
+                        b_lo[i] |= ((qh0[i] >> s) & 0x01010101) << 4;
+                        b_hi[i] |= ((qh1[i] >> s) & 0x01010101) << 4;
+                    }
+                }
+                const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
+                const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
+
+                const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+                mmq_few_tile_c C;
+                mmq_few_wmma(C, yf.qs[0], b_lo);
+                mmq_few_wmma(C, yf.qs[1], b_hi);
+#pragma unroll
+                for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+                    sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
+                    sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
+                }
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            sum[v] += dm.x*sum_d[v] - dm.y*sum_m[v];
+        }
+        return;
+    }
+
     [[maybe_unused]] int qh[8]; // Q5_K: bit s holds the high bit of sub-block s
     if constexpr (type == GGML_TYPE_Q5_K) {
 #pragma unroll
@@ -1127,7 +1182,6 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
 
     float sum_d[8] = {0.0f};
     float sum_m[8] = {0.0f};
-    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         int qs[8];
