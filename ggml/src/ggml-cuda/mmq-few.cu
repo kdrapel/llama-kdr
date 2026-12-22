@@ -986,7 +986,7 @@ static __global__ void mul_mat_q_few(
 // A second group of 16 columns spills registers with ROCm 7.2.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
            type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
            type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
@@ -1291,6 +1291,38 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
         mmq_few_tile_c C;
         mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
         mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
+        }
+    }
+}
+
+// Q8_0 has a block with its own scale per 32 values and 32 int8 quants (2-byte aligned).
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q8_0(const char * x, const int4 * y, float (&sum)[8]) {
+    const int i0 = 2*(threadIdx.x / 16);
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const block_q8_0 * bx = (const block_q8_0 *) x + s;
+        const float d = __half2float(bx->d);
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            int b_lo[2] = {get_int_b2(bx->qs, i0 + 0), get_int_b2(bx->qs, i0 + 1)};
+            int b_hi[2] = {get_int_b2(bx->qs, i0 + 4), get_int_b2(bx->qs, i0 + 5)};
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                b[i] = get_int_b2(bx->qs, i);
+            }
+            mmq_few_wmma(C, yf.qs[0], b + 0);
+            mmq_few_wmma(C, yf.qs[1], b + 4);
+        }
 #pragma unroll
         for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
             sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
@@ -1978,6 +2010,8 @@ template <ggml_type type, bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid, const uint64_t * grid_iq2s) {
     if constexpr (type == GGML_TYPE_Q4_0) {
         mmq_few_wmma_vec_dot_q4_0<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        mmq_few_wmma_vec_dot_q8_0<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q2_0) {
         mmq_few_wmma_vec_dot_q2_0<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q2_K) {
@@ -2238,6 +2272,7 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201) / RX 9060 XT (gfx1200)
         switch (type) {
             case GGML_TYPE_Q4_0:    return make_int2(3, 16);
+            case GGML_TYPE_Q8_0:    return make_int2(4, 16);
             case GGML_TYPE_Q2_0:    return make_int2(4, 16);
             case GGML_TYPE_Q2_K:    return make_int2(4, 16);
             case GGML_TYPE_Q3_K:    return make_int2(4, 16);
@@ -2294,6 +2329,9 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     switch (src0->type) {
         case GGML_TYPE_Q4_0:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_0>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), stream);
             break;
         case GGML_TYPE_Q2_0:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_0>(src0, src1, dst, src1_q.get(), stream);
