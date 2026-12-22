@@ -368,22 +368,34 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * GGML_CUDA_
 #endif // defined(GGML_USE_HIP)
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
-    q = __vsub4(q, 0x08080808);
-
-    const int8_t * q8 = (const int8_t *) &q;
 
     if constexpr (std::is_same_v<T, half>) {
 #ifdef FP16_AVAILABLE
         const half2 d = __half2half2(x[ib].d);
-
+#if defined(GGML_USE_HIP)
+        // 0x6400 | nibble is exact fp16 (1024 + nibble); subtract 1032 (0x6408) for (nibble - 8)
+        const half2 bias = __halves2half2(__ushort_as_half(0x6408), __ushort_as_half(0x6408));
+        const uint32_t qu = (uint32_t) q;
+        const uint32_t h0 = (qu & 0x000000FFu) | ((qu << 8) & 0x00FF0000u) | 0x64006400u;
+        ((half2 *) dst)[0] = d * (*reinterpret_cast<const half2 *>(&h0) - bias);
+        if constexpr (ne == 4) {
+            const uint32_t h1 = ((qu >> 16) & 0x000000FFu) | ((qu >> 8) & 0x00FF0000u) | 0x64006400u;
+            ((half2 *) dst)[1] = d * (*reinterpret_cast<const half2 *>(&h1) - bias);
+        }
+#else
+        q = __vsub4(q, 0x08080808);
+        const int8_t * q8 = (const int8_t *) &q;
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
             ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
         }
+#endif // defined(GGML_USE_HIP)
 #else
         NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
     } else if constexpr (std::is_same_v<T, float>) {
+        q = __vsub4(q, 0x08080808);
+        const int8_t * q8 = (const int8_t *) &q;
         const float d = x[ib].d;
 
 #pragma unroll
