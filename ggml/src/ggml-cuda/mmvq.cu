@@ -769,7 +769,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         }
     }
     if (table_id == MMVQ_PARAMETERS_RDNA4) {
-        if (ncols_dst <= 3 && (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S)) {
+        if (ncols_dst <= 3 && (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+                               type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+                               type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M)) {
             return 2;
         }
         return 1;
@@ -809,7 +811,13 @@ static __global__ void mul_mat_vec_q(
 
 #if defined(GGML_USE_HIP)
     [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1)];
-    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+    [[maybe_unused]] __shared__ uint64_t grid_iq2_s[type == GGML_TYPE_IQ2_XXS ? 256 : 1];
+    if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        for (int k = tid; k < 256; k += nwarps*warp_size) {
+            grid_iq2_s[k] = iq2xxs_grid[k];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
         for (int k = tid; k < 256; k += nwarps*warp_size) {
             grid_s[k] = iq3xxs_grid[k];
         }
@@ -979,7 +987,10 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
 #if defined(GGML_USE_HIP)
-                if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                if constexpr (type == GGML_TYPE_IQ2_XXS) {
+                    tmp[j][i] += vec_dot_iq2_xxs_q8_1_grid(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, grid_iq2_s);
+                } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
                     tmp[j][i] += vec_dot_iq3_xxs_q8_1_grid(
                         vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, grid_s);
                 } else if constexpr (type == GGML_TYPE_IQ3_S) {

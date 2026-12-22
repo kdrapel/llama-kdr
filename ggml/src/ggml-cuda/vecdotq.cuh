@@ -1293,8 +1293,8 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2
 
-static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, const uint64_t * __restrict__ grid) {
 
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
 
@@ -1305,16 +1305,20 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
+        const uint2 grid_pos = ((const uint2*)grid)[aux8[k0/2]];
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
 
+#if defined(GGML_USE_HIP)
+        const int grid0 = ggml_hip_apply_iq_signs_4(grid_pos.x, ggml_hip_iq_sign_bits_4(signs));
+        const int grid1 = ggml_hip_apply_iq_signs_4(grid_pos.y, ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
-        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
-
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
+        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
     }
@@ -1325,11 +1329,16 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     return d * sumi;
 }
 
+static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_iq2_xxs_q8_1_grid(vbq, bq8_1, kbx, iqs, iq2xxs_grid);
+}
+
 #define VDR_IQ2_XS_Q8_1_MMVQ 2
 #define VDR_IQ2_XS_Q8_1_MMQ  2
 
-static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1_grid(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, const uint64_t * __restrict__ grid) {
 
     const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
 
@@ -1342,15 +1351,19 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
+        const uint2 grid_pos = ((const uint2*)grid)[q2[l0/2] & 0x1FF];
         const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
 
+#if defined(GGML_USE_HIP)
+        const int grid_l = ggml_hip_apply_iq_signs_4(grid_pos.x, ggml_hip_iq_sign_bits_4(signs));
+        const int grid_h = ggml_hip_apply_iq_signs_4(grid_pos.y, ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
-
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
         if (l0 < 4) {
@@ -1364,6 +1377,11 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_iq2_xs_q8_1_grid(vbq, bq8_1, kbx, iqs, iq2xs_grid);
 }
 
 #define VDR_IQ2_S_Q8_1_MMVQ 2
@@ -1526,8 +1544,8 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 #define VDR_IQ1_S_Q8_1_MMVQ 1
 #define VDR_IQ1_S_Q8_1_MMQ  1
 
-static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ float vec_dot_iq1_s_q8_1_grid(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, const uint32_t * __restrict__ grid_lut) {
     const block_iq1_s * bq1 = (const block_iq1_s *) vbq + kbx;
 
     const int       qs_packed = get_int_b2(bq1->qs, iqs);
@@ -1538,7 +1556,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int grid = iq1s_grid_gpu[qs[l0/2] | (((qh >> 3*(l0/2)) & 0x07) << 8)];
+        const int grid = grid_lut[qs[l0/2] | (((qh >> 3*(l0/2)) & 0x07) << 8)];
 
         const int grid0 = (grid >> 0) & 0x0F0F0F0F;
         const int grid1 = (grid >> 4) & 0x0F0F0F0F;
@@ -1556,6 +1574,11 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     return d1q * (ds.x*sumi + ds.y*delta);
 }
 
+static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_iq1_s_q8_1_grid(vbq, bq8_1, kbx, iqs, iq1s_grid_gpu);
+}
+
 #define VDR_IQ1_M_Q8_1_MMVQ 1
 #define VDR_IQ1_M_Q8_1_MMQ  1
 
@@ -1567,40 +1590,34 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const int       qs_packed = get_int_b4(bq1->qs, iqs);
     const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
-    int   sumi[2] = {0};
-    float sumf[2] = {0.0f};
+    int sumi[2] = {0};
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int qhl = bq1->qh[2*iqs + l0/4] >> (4 * ((l0/2) % 2));
 
         const int grid = iq1s_grid_gpu[qs[l0/2] | ((qhl & 0x07) << 8)];
-
-        const int grid0 = (grid >> 0) & 0x0F0F0F0F;
-        const int grid1 = (grid >> 4) & 0x0F0F0F0F;
+        // IQ1M_DELTA == 0.125f and grid nibbles are in {0, 1, 2}, so (8*grid + 8*delta) fits in signed int8.
+        const int dl = (qhl & 0x08) ? 0x09090909 : 0x07070707;
+        const int grid0 = __vsub4(((grid >> 0) & 0x0F0F0F0F) << 3, dl);
+        const int grid1 = __vsub4(((grid >> 4) & 0x0F0F0F0F) << 3, dl);
 
         const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
 
         sumi[l0/4] = ggml_cuda_dp4a(grid0, u0, sumi[l0/4]);
         sumi[l0/4] = ggml_cuda_dp4a(grid1, u1, sumi[l0/4]);
-
-        const float delta = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f*IQ1M_DELTA/0x08);
-        int sumy = 0;
-        sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
-        sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
-        sumf[l0/4] += delta*sumy;
     }
 
     const uint16_t * sc = (const uint16_t *) bq1->scales;
 
     iq1m_scale_t scale;
     scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
-    const float d = __half2float(scale.f16) * __low2float(bq8_1[iqs].ds);
+    const float d = 0.125f * __half2float(scale.f16) * __low2float(bq8_1[iqs].ds);
 
     const int tmp = sc[iqs/2] >> (6*(iqs%2));
     const int sc0 = 2*((tmp >> 0) & 0x07) + 1;
     const int sc1 = 2*((tmp >> 3) & 0x07) + 1;
-    return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
+    return d * (sumi[0] * sc0 + sumi[1] * sc1);
 }
 
 #define VDR_IQ4_NL_Q8_1_MMVQ 2
