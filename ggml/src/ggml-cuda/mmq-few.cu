@@ -50,9 +50,9 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
     }
 }
 
-// Q4_K and Q5_K also need the src1 sums for their mins.
+// Q4_K, Q5_K and IQ1_S also need the src1 sums for their mins/deltas.
 static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ1_S ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
 }
 
 // Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
@@ -986,7 +986,9 @@ static __global__ void mul_mat_q_few(
 // A second group of 16 columns spills registers with ROCm 7.2.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+           type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
+           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
            type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
@@ -1296,6 +1298,277 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
     }
 }
 
+// Q2_0 has a single scale per 64 values (two 32-value sub-blocks) and 2-bit quants mapped via {-1, 0, 1, 2}.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q2_0(const char * x, const int4 * y, float (&sum)[8]) {
+    auto unpack_q2_0 = [](const int q, int & qx, int & qy) {
+#if defined(GGML_USE_HIP)
+        const uint32_t qx_indices = (q & 0x03) | ((q & 0x0C) << 6) | ((q & 0x30) << 12) | ((q & 0xC0) << 18);
+        const uint32_t qy_bits    = (uint32_t) q >> 8;
+        const uint32_t qy_indices = (qy_bits & 0x03) | ((qy_bits & 0x0C) << 6) | ((qy_bits & 0x30) << 12) | ((qy_bits & 0xC0) << 18);
+        qx = ggml_hip_perm(0x020100FF, 0x020100FF, qx_indices);
+        qy = ggml_hip_perm(0x020100FF, 0x020100FF, qy_indices);
+#else
+        const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+        const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+        qx = __byte_perm(qe, qo, 0x5140);
+        qy = __byte_perm(qe, qo, 0x7362);
+#endif
+    };
+
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const block_q2_0 * bx = (const block_q2_0 *) x + (s / 2);
+        const float d = __half2float(bx->d);
+        const uint16_t * qs = (const uint16_t *) bx->qs + 4*(s % 2);
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            int b_lo[2], b_hi[2];
+            unpack_q2_0(qs[h],     b_lo[0], b_lo[1]);
+            unpack_q2_0(qs[h + 2], b_hi[0], b_hi[1]);
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unpack_q2_0(qs[j], b[2*j + 0], b[2*j + 1]);
+            }
+            mmq_few_wmma(C, yf.qs[0], b + 0);
+            mmq_few_wmma(C, yf.qs[1], b + 4);
+        }
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
+        }
+    }
+}
+
+// IQ1_S has a 3-bit scale and 1-bit delta sign per 32 values and a 2048-entry 8-nibble grid.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq1_s(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid) {
+    const block_iq1_s * bx = (const block_iq1_s *) x;
+    const float d = __half2float(bx->d);
+
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const uint8_t * qs = bx->qs + 4*s;
+        const int qh = bx->qh[s];
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            const int g0 = grid[qs[h]     | (((qh >> (3*h))       & 0x07) << 8)];
+            const int g1 = grid[qs[h + 2] | (((qh >> (3*(h + 2))) & 0x07) << 8)];
+            int b_lo[2] = {(g0 >> 0) & 0x0F0F0F0F, (g0 >> 4) & 0x0F0F0F0F};
+            int b_hi[2] = {(g1 >> 0) & 0x0F0F0F0F, (g1 >> 4) & 0x0F0F0F0F};
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int g = grid[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+                b[2*l + 0] = (g >> 0) & 0x0F0F0F0F;
+                b[2*l + 1] = (g >> 4) & 0x0F0F0F0F;
+            }
+            mmq_few_wmma(C, yf.qs[0], b + 0);
+            mmq_few_wmma(C, yf.qs[1], b + 4);
+        }
+
+        const float d1q   = d * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum[v] += d1q * (mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]) + delta * mmq_few_wmma_get_sum(yf, v));
+        }
+    }
+}
+
+// IQ1_M has a 3-bit scale per 16 values, a 1-bit delta sign per 8 values, and a 2048-entry 8-nibble grid.
+// Since IQ1M_DELTA == 0.125f and grid nibbles are in {0, 1, 2}, (8*grid + 8*delta) fits in signed int8 ({-9,-7,-1,1,7,9}).
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq1_m(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid) {
+    const block_iq1_m * bx = (const block_iq1_m *) x;
+    const uint16_t * sc = (const uint16_t *) bx->scales;
+
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    const float d = 0.125f * __half2float(scale.f16);
+
+    float sum_d[8] = {0.0f};
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const uint8_t * qs = bx->qs + 4*s;
+        const int tmp = sc[s/2] >> (6*(s % 2));
+        const int sc0 = 2*((tmp >> 0) & 0x07) + 1;
+        const int sc1 = 2*((tmp >> 3) & 0x07) + 1;
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C_lo, C_hi;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            const int qhl_lo = bx->qh[2*s + 0] >> (4*h);
+            const int qhl_hi = bx->qh[2*s + 1] >> (4*h);
+            const int g0 = grid[qs[h]     | ((qhl_lo & 0x07) << 8)];
+            const int g1 = grid[qs[h + 2] | ((qhl_hi & 0x07) << 8)];
+            const int d_lo = (qhl_lo & 0x08) ? 0x09090909 : 0x07070707;
+            const int d_hi = (qhl_hi & 0x08) ? 0x09090909 : 0x07070707;
+            int b_lo[2] = {__vsub4(((g0 >> 0) & 0x0F0F0F0F) << 3, d_lo), __vsub4(((g0 >> 4) & 0x0F0F0F0F) << 3, d_lo)};
+            int b_hi[2] = {__vsub4(((g1 >> 0) & 0x0F0F0F0F) << 3, d_hi), __vsub4(((g1 >> 4) & 0x0F0F0F0F) << 3, d_hi)};
+            mmq_few_wmma(C_lo, yf.qs[0], b_lo);
+            mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int qhl = bx->qh[2*s + l/2] >> (4*(l % 2));
+                const int g = grid[qs[l] | ((qhl & 0x07) << 8)];
+                const int dl = (qhl & 0x08) ? 0x09090909 : 0x07070707;
+                b[2*l + 0] = __vsub4(((g >> 0) & 0x0F0F0F0F) << 3, dl);
+                b[2*l + 1] = __vsub4(((g >> 4) & 0x0F0F0F0F) << 3, dl);
+            }
+            mmq_few_wmma(C_lo, yf.qs[0], b + 0);
+            mmq_few_wmma(C_hi, yf.qs[1], b + 4);
+        }
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc0 + C_hi.x[v]*sc1);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+// Q2_K has a 4-bit scale and 4-bit min per 16 values, one WMMA per half of a sub-block.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q2_K(const char * x, const int4 * y, float (&sum)[8]) {
+    const block_q2_K * bx = (const block_q2_K *) x;
+    const float2 dm = __half22float2(bx->dm);
+    const int i0 = 2*(threadIdx.x / 16);
+
+    int ones[MMQ_FEW_WMMA_NE];
+#pragma unroll
+    for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
+        ones[i] = 0x01010101;
+    }
+
+    float sum_d[8] = {0.0f};
+    float sum_m[8] = {0.0f};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        int qs_lo[MMQ_FEW_WMMA_NE];
+        int qs_hi[MMQ_FEW_WMMA_NE];
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            mmq_few_wmma_get_ints_b2<2>((const char *) (bx->qs + 32*n),      4*i0, qs_lo);
+            mmq_few_wmma_get_ints_b2<2>((const char *) (bx->qs + 32*n + 16), 4*i0, qs_hi);
+        } else {
+            mmq_few_wmma_get_ints_b2<4>((const char *) (bx->qs + 32*n),      0, qs_lo);
+            mmq_few_wmma_get_ints_b2<4>((const char *) (bx->qs + 32*n + 16), 0, qs_hi);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int s = 4*n + j;
+            int b_lo[MMQ_FEW_WMMA_NE];
+            int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+            for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
+                b_lo[i] = (qs_lo[i] >> (2*j)) & 0x03030303;
+                b_hi[i] = (qs_hi[i] >> (2*j)) & 0x03030303;
+            }
+            const int sc_lo = bx->scales[2*s + 0] & 0x0F;
+            const int sc_hi = bx->scales[2*s + 1] & 0x0F;
+            const int mn_lo = bx->scales[2*s + 0] >> 4;
+            const int mn_hi = bx->scales[2*s + 1] >> 4;
+
+            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+            mmq_few_tile_c C_lo, C_hi, S_lo, S_hi;
+            mmq_few_wmma(C_lo, yf.qs[0], b_lo);
+            mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+            mmq_few_wmma(S_lo, yf.qs[0], ones);
+            mmq_few_wmma(S_hi, yf.qs[1], ones);
+#pragma unroll
+            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+                const float dy = mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v);
+                sum_d[v] += dy * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+                sum_m[v] += dy * float(S_lo.x[v]*mn_lo + S_hi.x[v]*mn_hi);
+            }
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += dm.x*sum_d[v] - dm.y*sum_m[v];
+    }
+}
+
+// Q3_K has a 6-bit scale (minus 32) per 16 values, one WMMA per half of a sub-block.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q3_K(const char * x, const int4 * y, float (&sum)[8]) {
+    const block_q3_K * bx = (const block_q3_K *) x;
+    const float d = __half2float(bx->d);
+    const int i0 = 2*(threadIdx.x / 16);
+
+    int hm_lo[MMQ_FEW_WMMA_NE];
+    int hm_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+    for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
+        const int idx = (MMQ_FEW_WMMA_NE == 2 ? i0 : 0) + i;
+        hm_lo[i] = ~get_int_b2(bx->hmask,      idx);
+        hm_hi[i] = ~get_int_b2(bx->hmask + 16, idx);
+    }
+
+    int sc[4];
+#pragma unroll
+    for (int ksc = 0; ksc < 4; ++ksc) {
+        sc[ksc] = unpack_scales_q3_K(bx->scales, ksc);
+    }
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        int qs_lo[MMQ_FEW_WMMA_NE];
+        int qs_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+        for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
+            const int idx = (MMQ_FEW_WMMA_NE == 2 ? i0 : 0) + i;
+            qs_lo[i] = get_int_b2(bx->qs + 32*n,      idx);
+            qs_hi[i] = get_int_b2(bx->qs + 32*n + 16, idx);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int s = 4*n + j;
+            int b_lo[MMQ_FEW_WMMA_NE];
+            int b_hi[MMQ_FEW_WMMA_NE];
+#pragma unroll
+            for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
+                b_lo[i] = __vsub4((qs_lo[i] >> (2*j)) & 0x03030303, ((hm_lo[i] >> s) & 0x01010101) << 2);
+                b_hi[i] = __vsub4((qs_hi[i] >> (2*j)) & 0x03030303, ((hm_hi[i] >> s) & 0x01010101) << 2);
+            }
+            const int sc_lo = (int8_t) (sc[s/2] >> (16*(s % 2) + 0));
+            const int sc_hi = (int8_t) (sc[s/2] >> (16*(s % 2) + 8));
+
+            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+            mmq_few_tile_c C_lo, C_hi;
+            mmq_few_wmma(C_lo, yf.qs[0], b_lo);
+            mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+#pragma unroll
+            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+            }
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
 // Q4_0 has a block with its own scale per 32 values.
 template <bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q4_0(const char * x, const int4 * y, float (&sum)[8]) {
@@ -1507,6 +1780,118 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq3_s(const char * x
     }
 }
 
+// IQ2_XXS has a 4-bit scale per 32 values and a 256-entry 8-value grid.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_xxs(const char * x, const int4 * y, float (&sum)[8], const uint64_t * grid) {
+    const block_iq2_xxs * bx = (const block_iq2_xxs *) x;
+    const float d = 0.125f * __half2float(bx->d);
+
+    auto decode_group = [grid](const uint32_t q_packed, const uint32_t aux32, const int l, int & grid_l, int & grid_h) {
+        const int * gp = (const int *)(grid + ((q_packed >> (8*l)) & 0xFF));
+        const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
+#if defined(GGML_USE_HIP)
+        grid_l = ggml_hip_apply_iq_signs_4(gp[0], ggml_hip_iq_sign_bits_4(signs));
+        grid_h = ggml_hip_apply_iq_signs_4(gp[1], ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
+        const int s0 = __vcmpne4(signs & 0x08040201, 0);
+        const int s1 = __vcmpne4(signs & 0x80402010, 0);
+        grid_l = __vsub4(gp[0] ^ s0, s0);
+        grid_h = __vsub4(gp[1] ^ s1, s1);
+#endif
+    };
+
+    float sum_d[8] = {0.0f};
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const uint32_t q_packed = get_int_b2(bx->qs, 2*s);
+        const uint32_t aux32    = get_int_b2(bx->qs, 2*s + 1);
+        const int ls = (aux32 >> 27) | 1;
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            int b_lo[2], b_hi[2];
+            decode_group(q_packed, aux32, h,     b_lo[0], b_lo[1]);
+            decode_group(q_packed, aux32, h + 2, b_hi[0], b_hi[1]);
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                decode_group(q_packed, aux32, l, b[2*l + 0], b[2*l + 1]);
+            }
+            mmq_few_wmma(C, yf.qs[0], b + 0);
+            mmq_few_wmma(C, yf.qs[1], b + 4);
+        }
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]*ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
+// IQ2_XS has a 4-bit scale per 16 values and a 512-entry 8-value grid.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_xs(const char * x, const int4 * y, float (&sum)[8], const uint64_t * grid) {
+    const block_iq2_xs * bx = (const block_iq2_xs *) x;
+    const float d = 0.125f * __half2float(bx->d);
+
+    auto decode_q = [grid](const uint16_t q, int & grid_l, int & grid_h) {
+        const int * gp = (const int *)(grid + (q & 0x1FF));
+        const uint32_t signs = unpack_ksigns(q >> 9);
+#if defined(GGML_USE_HIP)
+        grid_l = ggml_hip_apply_iq_signs_4(gp[0], ggml_hip_iq_sign_bits_4(signs));
+        grid_h = ggml_hip_apply_iq_signs_4(gp[1], ggml_hip_iq_sign_bits_4(signs >> 4));
+#else
+        const int s0 = __vcmpne4(signs & 0x08040201, 0);
+        const int s1 = __vcmpne4(signs & 0x80402010, 0);
+        grid_l = __vsub4(gp[0] ^ s0, s0);
+        grid_h = __vsub4(gp[1] ^ s1, s1);
+#endif
+    };
+
+    float sum_d[8] = {0.0f};
+    const int h = threadIdx.x / 16;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int ls_lo = 2*(bx->scales[s] & 0x0F) + 1;
+        const int ls_hi = 2*(bx->scales[s] >> 4) + 1;
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C_lo;
+        mmq_few_tile_c C_hi;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            int b_lo[2], b_hi[2];
+            decode_q(bx->qs[4*s + h],     b_lo[0], b_lo[1]);
+            decode_q(bx->qs[4*s + h + 2], b_hi[0], b_hi[1]);
+            mmq_few_wmma(C_lo, yf.qs[0], b_lo);
+            mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                decode_q(bx->qs[4*s + l], b[2*l + 0], b[2*l + 1]);
+            }
+            mmq_few_wmma(C_lo, yf.qs[0], b + 0);
+            mmq_few_wmma(C_hi, yf.qs[1], b + 4);
+        }
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*ls_lo + C_hi.x[v]*ls_hi);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
 // IQ2_S has a 4-bit scale per 16 values (one WMMA per half of a sub-block).
 template <bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq2_s(const char * x, const int4 * y, float (&sum)[8], const uint64_t * grid) {
@@ -1593,6 +1978,20 @@ template <ggml_type type, bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8], const uint32_t * grid, const uint64_t * grid_iq2s) {
     if constexpr (type == GGML_TYPE_Q4_0) {
         mmq_few_wmma_vec_dot_q4_0<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_Q2_0) {
+        mmq_few_wmma_vec_dot_q2_0<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_Q2_K) {
+        mmq_few_wmma_vec_dot_q2_K<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        mmq_few_wmma_vec_dot_q3_K<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_IQ1_S) {
+        mmq_few_wmma_vec_dot_iq1_s<half>(x, y, sum, grid);
+    } else if constexpr (type == GGML_TYPE_IQ1_M) {
+        mmq_few_wmma_vec_dot_iq1_m<half>(x, y, sum, grid);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        mmq_few_wmma_vec_dot_iq2_xxs<half>(x, y, sum, grid_iq2s);
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        mmq_few_wmma_vec_dot_iq2_xs<half>(x, y, sum, grid_iq2s);
     } else if constexpr (type == GGML_TYPE_IQ2_S) {
         mmq_few_wmma_vec_dot_iq2_s<half>(x, y, sum, grid_iq2s);
     } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
@@ -1627,9 +2026,16 @@ static __global__ void mul_mat_q_few_wmma(
     static_assert(mmq_few_wmma_supported(type), "unsupported type");
 
     extern __shared__ float buf_sum_mmq_few_wmma[];
-    [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1)];
-    [[maybe_unused]] __shared__ uint64_t grid_iq2s_s[type == GGML_TYPE_IQ2_S ? 1024 : 1];
-    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+    [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ? 2048 : (type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1))];
+    [[maybe_unused]] __shared__ uint64_t grid_iq2s_s[type == GGML_TYPE_IQ2_S ? 1024 : (type == GGML_TYPE_IQ2_XS ? 512 : (type == GGML_TYPE_IQ2_XXS ? 256 : 1))];
+    if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 2048; k += nwarps*warp_size) {
+            grid_s[k + tid] = iq1s_grid_gpu[k + tid];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
         const int tid = threadIdx.y*warp_size + threadIdx.x;
         grid_s[tid]             = iq3xxs_grid[tid];
         grid_s[tid + 128]       = iq3xxs_grid[tid + 128];
@@ -1640,6 +2046,20 @@ static __global__ void mul_mat_q_few_wmma(
         grid_s[tid + 128]       = iq3s_grid[tid + 128];
         grid_s[tid + 256]       = iq3s_grid[tid + 256];
         grid_s[tid + 384]       = iq3s_grid[tid + 384];
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 256; k += nwarps*warp_size) {
+            grid_iq2s_s[k + tid] = iq2xxs_grid[k + tid];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 512; k += nwarps*warp_size) {
+            grid_iq2s_s[k + tid] = iq2xs_grid[k + tid];
+        }
         __syncthreads();
     } else if constexpr (type == GGML_TYPE_IQ2_S) {
         const int tid = threadIdx.y*warp_size + threadIdx.x;
@@ -1818,6 +2238,13 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201) / RX 9060 XT (gfx1200)
         switch (type) {
             case GGML_TYPE_Q4_0:    return make_int2(3, 16);
+            case GGML_TYPE_Q2_0:    return make_int2(4, 16);
+            case GGML_TYPE_Q2_K:    return make_int2(4, 16);
+            case GGML_TYPE_Q3_K:    return make_int2(4, 16);
+            case GGML_TYPE_IQ1_S:   return make_int2(4, 16);
+            case GGML_TYPE_IQ1_M:   return make_int2(4, 16);
+            case GGML_TYPE_IQ2_XXS: return make_int2(4, 16);
+            case GGML_TYPE_IQ2_XS:  return make_int2(4, 16);
             case GGML_TYPE_IQ2_S:   return make_int2(4, 16);
             case GGML_TYPE_IQ3_XXS: return make_int2(4, 16);
             case GGML_TYPE_IQ3_S:   return make_int2(4, 16);
@@ -1867,6 +2294,27 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     switch (src0->type) {
         case GGML_TYPE_Q4_0:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_0>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_Q2_0:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_0>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_Q2_K:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_K>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_Q3_K:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ1_S:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ1_S>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ1_M:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ1_M>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XXS>(src0, src1, dst, src1_q.get(), stream);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XS>(src0, src1, dst, src1_q.get(), stream);
             break;
         case GGML_TYPE_IQ2_S:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_S>(src0, src1, dst, src1_q.get(), stream);
