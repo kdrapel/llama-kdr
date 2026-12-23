@@ -1539,11 +1539,11 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q2_K(const char * x,
     }
 }
 
-// Q3_K has a 6-bit scale (minus 32) per 16 values, one WMMA per half of a sub-block.
+// Q3_K has a 6-bit scale (minus 32) per 16 values, upcast losslessly to int8 via -sc*(q_u - 4) = sc*(4 - q_u).
 template <bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q3_K(const char * x, const int4 * y, float (&sum)[8]) {
     const block_q3_K * bx = (const block_q3_K *) x;
-    const float d = __half2float(bx->d);
+    const float d = -__half2float(bx->d);
     const int i0 = 2*(threadIdx.x / 16);
 
     int hm_lo[MMQ_FEW_WMMA_NE];
@@ -1551,8 +1551,8 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q3_K(const char * x,
 #pragma unroll
     for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
         const int idx = (MMQ_FEW_WMMA_NE == 2 ? i0 : 0) + i;
-        hm_lo[i] = ~get_int_b2(bx->hmask,      idx);
-        hm_hi[i] = ~get_int_b2(bx->hmask + 16, idx);
+        hm_lo[i] = get_int_b2(bx->hmask,      idx);
+        hm_hi[i] = get_int_b2(bx->hmask + 16, idx);
     }
 
     int sc[4];
@@ -1575,23 +1575,39 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q3_K(const char * x,
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int s = 4*n + j;
+            const int sc_lo = (int8_t) (sc[s/2] >> (16*(s % 2) + 0));
+            const int sc_hi = (int8_t) (sc[s/2] >> (16*(s % 2) + 8));
+
+            const uint32_t lut_lo0 = ggml_hip_perm(
+                ggml_hip_perm(sc_lo,   2*sc_lo, 0x00000400u),
+                ggml_hip_perm(3*sc_lo, 4*sc_lo, 0x00000400u), 0x05040100u);
+            const uint32_t lut_hi0 = ggml_hip_perm(
+                ggml_hip_perm(-3*sc_lo, -2*sc_lo, 0x00000400u),
+                ggml_hip_perm(-sc_lo,    0,       0x00000400u), 0x05040100u);
+            const uint32_t lut_lo1 = ggml_hip_perm(
+                ggml_hip_perm(sc_hi,   2*sc_hi, 0x00000400u),
+                ggml_hip_perm(3*sc_hi, 4*sc_hi, 0x00000400u), 0x05040100u);
+            const uint32_t lut_hi1 = ggml_hip_perm(
+                ggml_hip_perm(-3*sc_hi, -2*sc_hi, 0x00000400u),
+                ggml_hip_perm(-sc_hi,    0,       0x00000400u), 0x05040100u);
+
             int b_lo[MMQ_FEW_WMMA_NE];
             int b_hi[MMQ_FEW_WMMA_NE];
 #pragma unroll
             for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
-                b_lo[i] = __vsub4((qs_lo[i] >> (2*j)) & 0x03030303, ((hm_lo[i] >> s) & 0x01010101) << 2);
-                b_hi[i] = __vsub4((qs_hi[i] >> (2*j)) & 0x03030303, ((hm_hi[i] >> s) & 0x01010101) << 2);
+                const int q_lo = ((qs_lo[i] >> (2*j)) & 0x03030303) | (((hm_lo[i] >> s) & 0x01010101) << 2);
+                const int q_hi = ((qs_hi[i] >> (2*j)) & 0x03030303) | (((hm_hi[i] >> s) & 0x01010101) << 2);
+                b_lo[i] = ggml_hip_perm(lut_hi0, lut_lo0, q_lo);
+                b_hi[i] = ggml_hip_perm(lut_hi1, lut_lo1, q_hi);
             }
-            const int sc_lo = (int8_t) (sc[s/2] >> (16*(s % 2) + 0));
-            const int sc_hi = (int8_t) (sc[s/2] >> (16*(s % 2) + 8));
 
             const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
-            mmq_few_tile_c C_lo, C_hi;
-            mmq_few_wmma(C_lo, yf.qs[0], b_lo);
-            mmq_few_wmma(C_hi, yf.qs[1], b_hi);
+            mmq_few_tile_c C;
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
             }
         }
     }
