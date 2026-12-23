@@ -2008,6 +2008,175 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+static __global__ void dflash2_conv2_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ dyn0,
+        const float * __restrict__ dyn1,
+        const int64_t dyn_stride_f32,
+        const float * __restrict__ base0,
+        const float * __restrict__ base1,
+        float * __restrict__ out,
+        const int64_t H,
+        const int64_t group_size,
+        const int64_t block_size,
+        const int64_t total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t tok = idx / H;
+    const int64_t c   = idx - tok * H;
+    const int64_t t   = tok % block_size;
+    const int64_t g   = c / group_size;
+
+    float acc = (base0[c] + dyn0[tok * dyn_stride_f32 + g]) * x[idx];
+    if (t > 0) {
+        acc = fmaf(base1[c] + dyn1[tok * dyn_stride_f32 + g], x[idx - H], acc);
+    }
+    out[idx] = acc;
+}
+
+static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_op ops[8] = {
+        GGML_OP_MUL, GGML_OP_MUL, GGML_OP_ADD,
+        GGML_OP_PAD,
+        GGML_OP_MUL, GGML_OP_MUL, GGML_OP_ADD,
+        GGML_OP_ADD,
+    };
+    int idxs[8];
+
+    int j = i;
+    for (int k = 0; k < 8; ++k, ++j) {
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
+            return 0;
+        }
+        idxs[k] = j;
+    }
+    const ggml_tensor * mul_c0 = cgraph->nodes[idxs[0]];
+    const ggml_tensor * mul_b0 = cgraph->nodes[idxs[1]];
+    const ggml_tensor * add0   = cgraph->nodes[idxs[2]];
+    const ggml_tensor * pad1   = cgraph->nodes[idxs[3]];
+    const ggml_tensor * mul_c1 = cgraph->nodes[idxs[4]];
+    const ggml_tensor * mul_b1 = cgraph->nodes[idxs[5]];
+    const ggml_tensor * add1   = cgraph->nodes[idxs[6]];
+    ggml_tensor *       dst    = cgraph->nodes[idxs[7]];
+
+    const ggml_tensor * term0    = dst->src[0];
+    const ggml_tensor * term1    = dst->src[1];
+    const ggml_tensor * val_grp0 = mul_c0->src[0];
+    const ggml_tensor * coeff_tap0 = mul_c0->src[1];
+    const ggml_tensor * base_tap0  = mul_b0->src[1];
+    const ggml_tensor * val_grp1   = mul_c1->src[0];
+    const ggml_tensor * coeff_tap1 = mul_c1->src[1];
+    const ggml_tensor * base_tap1  = mul_b1->src[1];
+
+    if (mul_b0->src[0] != val_grp0 || add0->src[0] != mul_c0 || add0->src[1] != mul_b0) {
+        return 0;
+    }
+    if (mul_b1->src[0] != val_grp1 || add1->src[0] != mul_c1 || add1->src[1] != mul_b1) {
+        return 0;
+    }
+    if (term0->op != GGML_OP_RESHAPE || term0->src[0] != add0 ||
+        term1->op != GGML_OP_RESHAPE || term1->src[0] != add1 ||
+        val_grp1->op != GGML_OP_RESHAPE || val_grp1->src[0] != pad1) {
+        return 0;
+    }
+    if (!ggml_are_same_shape(val_grp0, val_grp1)) {
+        return 0;
+    }
+
+    // verify none of the fused intermediates are graph outputs or used outside this subgraph
+    for (int k = 0; k < 7; ++k) {
+        const ggml_tensor * t = cgraph->nodes[idxs[k]];
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return 0;
+        }
+        if (ggml_node_get_use_count(cgraph, idxs[k]) != 1) {
+            return 0;
+        }
+    }
+    if ((dst->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+
+    // verify tap-1 left pad by 1 along the block token dimension
+    const int32_t * pp = (const int32_t *) pad1->op_params;
+    if (pp[0] != 0 || pp[1] != 0 || pp[2] != 1 || pp[3] != 0 ||
+        pp[4] != 0 || pp[5] != 0 || pp[6] != 0 || pp[7] != 0 || pp[8] != 0) {
+        return 0;
+    }
+
+    for (const ggml_tensor * t : { val_grp0, coeff_tap0, base_tap0, val_grp1, coeff_tap1, base_tap1, pad1, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+    if (!ggml_is_contiguous(val_grp0) || !ggml_is_contiguous(base_tap0) ||
+        !ggml_is_contiguous(base_tap1) || !ggml_is_contiguous(dst)) {
+        return 0;
+    }
+
+    const int64_t group_size = val_grp0->ne[0];
+    const int64_t n_groups   = val_grp0->ne[1];
+    const int64_t n_tokens   = val_grp0->ne[2];
+    const int64_t H          = group_size * n_groups;
+    const int64_t block_size = pad1->ne[1];
+    const int64_t n_blocks   = pad1->ne[2];
+
+    if (val_grp0->ne[3] != 1 || pad1->ne[0] != H || pad1->ne[3] != 1 ||
+        block_size <= 1 || n_blocks <= 0 || block_size * n_blocks != n_tokens ||
+        dst->ne[0] != H || dst->ne[1] != n_tokens || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return 0;
+    }
+    if (coeff_tap0->ne[0] != 1 || coeff_tap0->ne[1] != n_groups || coeff_tap0->ne[2] != n_tokens || coeff_tap0->ne[3] != 1 ||
+        coeff_tap1->ne[0] != 1 || coeff_tap1->ne[1] != n_groups || coeff_tap1->ne[2] != n_tokens || coeff_tap1->ne[3] != 1) {
+        return 0;
+    }
+    if (coeff_tap0->nb[1] != sizeof(float) || coeff_tap1->nb[1] != sizeof(float) ||
+        coeff_tap0->nb[2] != coeff_tap1->nb[2] || coeff_tap0->nb[2] % sizeof(float) != 0) {
+        return 0;
+    }
+    if (base_tap0->ne[0] != group_size || base_tap0->ne[1] != n_groups || base_tap0->ne[2] != 1 || base_tap0->ne[3] != 1 ||
+        base_tap1->ne[0] != group_size || base_tap1->ne[1] != n_groups || base_tap1->ne[2] != 1 || base_tap1->ne[3] != 1) {
+        return 0;
+    }
+
+    const ggml_tensor * prev = pad1->src[0];
+    if (prev->type != GGML_TYPE_F32 || prev->data != val_grp0->data ||
+        prev->ne[0] != H || prev->ne[1] != block_size - 1 || prev->ne[2] != n_blocks || prev->ne[3] != 1 ||
+        prev->nb[0] != sizeof(float) || prev->nb[1] != (size_t) H * sizeof(float) ||
+        prev->nb[2] != (size_t) H * block_size * sizeof(float)) {
+        return 0;
+    }
+
+    if (ggml_cuda_tensors_overlap(val_grp0, dst) || ggml_cuda_tensors_overlap(coeff_tap0, dst) ||
+        ggml_cuda_tensors_overlap(coeff_tap1, dst) || ggml_cuda_tensors_overlap(base_tap0, dst) ||
+        ggml_cuda_tensors_overlap(base_tap1, dst)) {
+        return 0;
+    }
+
+    const int64_t total          = H * n_tokens;
+    const int64_t dyn_stride_f32 = (int64_t) (coeff_tap0->nb[2] / sizeof(float));
+    const int     block_threads  = 256;
+    const int     grid_blocks    = (int) ((total + block_threads - 1) / block_threads);
+    dflash2_conv2_f32<<<grid_blocks, block_threads, 0, cuda_ctx->stream()>>>(
+        (const float *) val_grp0->data,
+        (const float *) coeff_tap0->data,
+        (const float *) coeff_tap1->data,
+        dyn_stride_f32,
+        (const float *) base_tap0->data,
+        (const float *) base_tap1->data,
+        (float *) dst->data,
+        H,
+        group_size,
+        block_size,
+        total);
+    return idxs[7] - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2030,6 +2199,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL) {
+        if (int n = ggml_cuda_try_fuse_dflash2_conv(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
