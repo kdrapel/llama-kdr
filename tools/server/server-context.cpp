@@ -2292,7 +2292,13 @@ private:
                 const auto orb_cfg = llama_narmer_orbital_config::from_env(true);
                 const size_t anchor_cap = llama_memory_narmer_anchor_cap(mem_tgt);
 
-                if (orb_cfg.enabled && task.tokens.size() > frame_cap) {
+                // Avoid mutating structured chat/tool-call transcripts mid-message (breaks tool-output
+                // boundaries and prompt-cache prefix matching in agent harnesses like Pi).
+                const bool is_structured_chat = !task.params.message_spans.spans.empty();
+                const char * env_t2 = std::getenv("LLAMA_NARMER_TIER2");
+                const bool force_t2 = env_t2 && std::strcmp(env_t2, "force") == 0;
+
+                if (orb_cfg.enabled && (!is_structured_chat || force_t2) && task.tokens.size() > frame_cap) {
                     llama_tokens all_toks = task.tokens.get_text_tokens();
                     const size_t n_all = all_toks.size();
                     const size_t anchor_end = std::min(anchor_cap, n_all);

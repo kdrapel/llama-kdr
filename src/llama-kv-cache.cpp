@@ -793,33 +793,6 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    // if seq_rm removes any compacted gist slot, reset narmer cleanly so no gaps remain
-    if (narmer && narmer->is_ready() && narmer->gist_count() > 0 && n_stream == 1) {
-        const auto & cells = v_cells[0];
-        const uint32_t anchor_cap = narmer->config().anchor_cap;
-        const uint32_t gist_end   = anchor_cap + narmer->gist_count();
-        bool hits_gist = (seq_id == -1 && p0 == 0 && p1 == std::numeric_limits<llama_pos>::max());
-        if (!hits_gist) {
-            for (uint32_t slot = anchor_cap; slot < gist_end && slot < cells.size(); ++slot) {
-                if (!cells.is_empty(slot) && cells.pos_in(slot, p0, p1) &&
-                        (seq_id == -1 || cells.seq_has(slot, seq_id))) {
-                    hits_gist = true;
-                    break;
-                }
-            }
-        }
-        if (hits_gist) {
-            LLAMA_LOG_DEBUG("narmer: seq_rm [%d, %d) overlapped gist slots, resetting field\n", p0, p1);
-            narmer->reset();
-            for (uint32_t slot = anchor_cap; slot < cells.size(); ++slot) {
-                if (!v_cells[0].is_empty(slot)) {
-                    v_cells[0].rm(slot);
-                }
-            }
-            v_heads[0] = std::min<uint32_t>(v_heads[0], anchor_cap);
-        }
-    }
-
     // If there is no range then return early to avoid looping over all cells.
     if (p0 == p1) {
         return;
@@ -865,33 +838,6 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
-    }
-
-    // if seq_rm removes any compacted gist slot, reset narmer cleanly so no gaps remain
-    if (narmer && narmer->is_ready() && narmer->gist_count() > 0 && n_stream == 1) {
-        const auto & cells = v_cells[0];
-        const uint32_t anchor_cap = narmer->config().anchor_cap;
-        const uint32_t gist_end   = anchor_cap + narmer->gist_count();
-        bool hits_gist = (seq_id == -1 && p0 == 0 && p1 == std::numeric_limits<llama_pos>::max());
-        if (!hits_gist) {
-            for (uint32_t slot = anchor_cap; slot < gist_end && slot < cells.size(); ++slot) {
-                if (!cells.is_empty(slot) && cells.pos_in(slot, p0, p1) &&
-                        (seq_id == -1 || cells.seq_has(slot, seq_id))) {
-                    hits_gist = true;
-                    break;
-                }
-            }
-        }
-        if (hits_gist) {
-            LLAMA_LOG_DEBUG("narmer: seq_rm [%d, %d) overlapped gist slots, resetting field\n", p0, p1);
-            narmer->reset();
-            for (uint32_t slot = anchor_cap; slot < cells.size(); ++slot) {
-                if (!v_cells[0].is_empty(slot)) {
-                    v_cells[0].rm(slot);
-                }
-            }
-            v_heads[0] = std::min<uint32_t>(v_heads[0], anchor_cap);
-        }
     }
 
     // If there is no range then return early to avoid looping over the cache.
