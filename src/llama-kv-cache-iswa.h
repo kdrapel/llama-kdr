@@ -90,6 +90,10 @@ public:
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
 
+    void     set_narmer_anchor(uint32_t anchor_cap) override;
+    uint32_t narmer_frame_cap()  const override;
+    uint32_t narmer_anchor_cap() const override;
+
 private:
     const bool unified;
 

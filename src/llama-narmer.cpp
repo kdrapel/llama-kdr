@@ -41,11 +41,13 @@ llama_narmer_config llama_narmer_config::from_env(uint32_t n_ubatch) {
         return cfg;
     }
 
+    const char * env_anc = std::getenv("LLAMA_NARMER_ANCHOR");
+    cfg.anchor_auto     = !(env_anc && env_anc[0]);
     cfg.anchor_cap      = getenv_u32("LLAMA_NARMER_ANCHOR", cfg.anchor_cap);
     cfg.gist_cap        = getenv_u32("LLAMA_NARMER_GIST",   cfg.gist_cap);
     cfg.bridge_cap      = getenv_u32("LLAMA_NARMER_BRIDGE", cfg.bridge_cap);
     cfg.window_cap      = getenv_u32("LLAMA_NARMER_WINDOW", cfg.window_cap);
-    cfg.ubatch_headroom = std::max(n_ubatch, 512u);
+    cfg.ubatch_headroom = std::max(n_ubatch, 2048u);
     cfg.lambda_mass     = getenv_f32("LLAMA_NARMER_LAMBDA_MASS", cfg.lambda_mass);
     cfg.lambda_read     = getenv_f32("LLAMA_NARMER_LAMBDA_READ", cfg.lambda_read);
     cfg.lambda_topic    = getenv_f32("LLAMA_NARMER_LAMBDA_TOPIC", cfg.lambda_topic);
@@ -212,6 +214,20 @@ void llama_narmer_field::reset() {
     active_wells = 0;
     n_merges = 0;
     std::fill(host_slot_bias.begin(), host_slot_bias.end(), 0.0f);
+}
+
+void llama_narmer_field::set_anchor_cap(uint32_t new_anchor_cap, uint32_t kv_size) {
+    if (!cfg.anchor_auto || active_wells > 0 || n_merges > 0) {
+        return;
+    }
+    // leave room for gist + bridge + at least 512 exact window + ubatch headroom
+    const uint32_t reserved = cfg.gist_cap + cfg.bridge_cap + 512u + cfg.ubatch_headroom;
+    const uint32_t max_anc  = (kv_size > reserved) ? std::min<uint32_t>(3072u, kv_size - reserved) : 256u;
+    const uint32_t clamped  = std::max<uint32_t>(256u, std::min(new_anchor_cap, max_anc));
+    if (clamped != cfg.anchor_cap) {
+        cfg.anchor_cap = clamped;
+        LLAMA_LOG_INFO("narmer: auto-sized anchor_cap = %u\n", cfg.anchor_cap);
+    }
 }
 
 void llama_narmer_field::release_device_buffers() {
@@ -522,6 +538,7 @@ llama_narmer_field::llama_narmer_field(
 
 llama_narmer_field::~llama_narmer_field() = default;
 void llama_narmer_field::reset() { active_wells = 0; n_merges = 0; }
+void llama_narmer_field::set_anchor_cap(uint32_t, uint32_t) {}
 void llama_narmer_field::release_device_buffers() {}
 bool llama_narmer_field::ensure_device_buffers(const std::vector<ggml_tensor *> &, const std::vector<ggml_tensor *> &) { return false; }
 bool llama_narmer_field::compact(const std::vector<ggml_tensor *> &, const std::vector<ggml_tensor *> &, uint32_t, uint32_t, uint32_t, const float *, uint64_t, int32_t) { return false; }

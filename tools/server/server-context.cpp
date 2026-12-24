@@ -2279,35 +2279,28 @@ private:
             return false;
         }
 
-        // narmer Tier-2: index prompt body outside [anchor] and [tail], then inject
-        // verbatim BM25/MMR-recalled passages right before the final user query/tail
-        // so both global (Tier-1 gist) and SWA layers attend to them verbatim.
+        // narmer Tier-2: auto-size anchor to system prompt, index body outside [anchor] and [tail],
+        // and inject verbatim BM25/MMR-recalled passages only once prompt exceeds Tier-1 frame_cap.
         if (task.tokens.n_media() == 0 && task.type == SERVER_TASK_TYPE_COMPLETION) {
-            const char * env_nm = std::getenv("LLAMA_NARMER");
-            const bool nm_on = env_nm && env_nm[0] && std::strcmp(env_nm, "0") != 0 && std::strcmp(env_nm, "false") != 0;
-            if (nm_on) {
+            llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+            uint32_t frame_cap = llama_memory_narmer_frame_cap(mem_tgt);
+            if (frame_cap > 0) {
+                if (slot.prompt.n_system > 0) {
+                    llama_memory_set_narmer_anchor(mem_tgt, static_cast<uint32_t>(slot.prompt.n_system));
+                    frame_cap = llama_memory_narmer_frame_cap(mem_tgt);
+                }
                 const auto orb_cfg = llama_narmer_orbital_config::from_env(true);
-                const char * env_anc = std::getenv("LLAMA_NARMER_ANCHOR");
-                const size_t anchor_cap = (env_anc && env_anc[0]) ? static_cast<size_t>(std::strtoul(env_anc, nullptr, 10)) : 256u;
-                const char * env_win = std::getenv("LLAMA_NARMER_WINDOW");
-                const size_t window_cap = (env_win && env_win[0]) ? static_cast<size_t>(std::strtoul(env_win, nullptr, 10)) : 1024u;
-                const size_t trigger_len = anchor_cap + window_cap;
+                const size_t anchor_cap = llama_memory_narmer_anchor_cap(mem_tgt);
 
-                if (orb_cfg.enabled && task.tokens.size() > trigger_len) {
+                if (orb_cfg.enabled && task.tokens.size() > frame_cap) {
                     llama_tokens all_toks = task.tokens.get_text_tokens();
                     const size_t n_all = all_toks.size();
                     const size_t anchor_end = std::min(anchor_cap, n_all);
-                    size_t tail_start = n_all > 192u ? n_all - 192u : anchor_end;
-                    if (slot.prompt.last_user_pos > static_cast<int32_t>(anchor_end) &&
-                        static_cast<size_t>(slot.prompt.last_user_pos) < n_all) {
-                        tail_start = static_cast<size_t>(slot.prompt.last_user_pos);
-                    }
+                    // always anchor tail/query near the end so tool-result turns don't fall back to an older user message
+                    const size_t tail_start  = n_all > 192u ? n_all - 192u : anchor_end;
+                    const size_t query_start = n_all > 64u  ? n_all - 64u  : tail_start;
                     if (tail_start > anchor_end + 64u && n_all > tail_start) {
                         llama_tokens body_toks(all_toks.begin() + anchor_end, all_toks.begin() + tail_start);
-                        // for raw completions without chat spans, focus BM25 query on the last ~64 tokens
-                        const size_t query_start = (slot.prompt.last_user_pos > static_cast<int32_t>(anchor_end))
-                            ? tail_start
-                            : (n_all > 64u ? n_all - 64u : tail_start);
                         llama_tokens query_toks(all_toks.begin() + query_start, all_toks.end());
 
                         const std::string body_text  = common_detokenize(ctx_tgt, body_toks, /*special=*/false);
@@ -2325,7 +2318,6 @@ private:
                             if (!rec_toks.empty()) {
                                 llama_tokens new_toks;
                                 new_toks.reserve(n_all + rec_toks.size());
-                                // inject right before the query/tail so recalled tokens stay in the exact window
                                 new_toks.insert(new_toks.end(), all_toks.begin(), all_toks.begin() + query_start);
                                 new_toks.insert(new_toks.end(), rec_toks.begin(), rec_toks.end());
                                 new_toks.insert(new_toks.end(), all_toks.begin() + query_start, all_toks.end());

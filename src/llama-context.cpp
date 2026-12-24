@@ -5436,6 +5436,20 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+void llama_memory_set_narmer_anchor(llama_memory_t mem, uint32_t anchor_cap) {
+    if (mem) {
+        mem->set_narmer_anchor(anchor_cap);
+    }
+}
+
+uint32_t llama_memory_narmer_frame_cap(llama_memory_t mem) {
+    return mem ? mem->narmer_frame_cap() : 0;
+}
+
+uint32_t llama_memory_narmer_anchor_cap(llama_memory_t mem) {
+    return mem ? mem->narmer_anchor_cap() : 0;
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.

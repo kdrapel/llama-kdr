@@ -325,6 +325,26 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
+void llama_kv_cache_iswa::set_narmer_anchor(uint32_t anchor_cap) {
+    if (auto * nf = kv_base->get_narmer()) {
+        nf->set_anchor_cap(anchor_cap, kv_base->get_size());
+    }
+}
+
+uint32_t llama_kv_cache_iswa::narmer_frame_cap() const {
+    if (auto * nf = kv_base->get_narmer()) {
+        return nf->config().frame_cap();
+    }
+    return 0;
+}
+
+uint32_t llama_kv_cache_iswa::narmer_anchor_cap() const {
+    if (auto * nf = kv_base->get_narmer()) {
+        return nf->config().anchor_cap;
+    }
+    return 0;
+}
+
 //
 // llama_kv_cache_iswa_context
 //

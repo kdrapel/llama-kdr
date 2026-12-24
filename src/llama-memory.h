@@ -132,6 +132,10 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    virtual void     set_narmer_anchor(uint32_t /* anchor_cap */) {}
+    virtual uint32_t narmer_frame_cap()  const { return 0; }
+    virtual uint32_t narmer_anchor_cap() const { return 0; }
+
     //
     // ops
     //

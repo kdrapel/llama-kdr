@@ -858,6 +858,11 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Narmer fixed-frame KV helpers (no-ops when narmer is inactive)
+    LLAMA_API void     llama_memory_set_narmer_anchor(llama_memory_t mem, uint32_t anchor_cap);
+    LLAMA_API uint32_t llama_memory_narmer_frame_cap (llama_memory_t mem);
+    LLAMA_API uint32_t llama_memory_narmer_anchor_cap(llama_memory_t mem);
+
     //
     // State / sessions
     //

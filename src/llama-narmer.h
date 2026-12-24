@@ -8,10 +8,11 @@ struct ggml_tensor;
 struct llama_narmer_config {
     bool     enabled          = false;
     uint32_t anchor_cap       = 256;
+    bool     anchor_auto      = true;
     uint32_t gist_cap         = 512;
     uint32_t bridge_cap       = 128;
-    uint32_t window_cap       = 1024;
-    uint32_t ubatch_headroom  = 512;
+    uint32_t window_cap       = 2048;
+    uint32_t ubatch_headroom  = 2048;
     float    lambda_mass      = 0.08f;
     float    lambda_read      = 0.25f;
     float    lambda_topic     = 0.04f;
@@ -25,9 +26,10 @@ struct llama_narmer_config {
     }
 
     uint32_t total_cells() const {
-        // pad to 256 like llama_kv_cache_iswa SWA cache
-        const uint32_t raw = frame_cap() + ubatch_headroom;
-        return ((raw + 255u) / 256u) * 256u;
+        // pad to 256 like llama_kv_cache_iswa SWA cache; reserve room for auto-sized anchor
+        const uint32_t raw    = frame_cap() + ubatch_headroom;
+        const uint32_t padded = ((raw + 255u) / 256u) * 256u;
+        return anchor_auto ? std::max<uint32_t>(padded, 6144u) : padded;
     }
 
     static llama_narmer_config from_env(uint32_t n_ubatch);
@@ -50,6 +52,8 @@ public:
     llama_narmer_field & operator=(const llama_narmer_field &) = delete;
 
     const llama_narmer_config & config() const { return cfg; }
+
+    void set_anchor_cap(uint32_t new_anchor_cap, uint32_t kv_size);
 
     uint32_t gist_count() const { return active_wells; }
     uint64_t total_merges() const { return n_merges; }
