@@ -18,6 +18,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "src/llama-narmer-orbital.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -2276,6 +2277,67 @@ private:
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
             return false;
+        }
+
+        // narmer Tier-2: index prompt body outside [anchor] and [tail], then inject
+        // verbatim BM25/MMR-recalled passages right before the final user query/tail
+        // so both global (Tier-1 gist) and SWA layers attend to them verbatim.
+        if (task.tokens.n_media() == 0 && task.type == SERVER_TASK_TYPE_COMPLETION) {
+            const char * env_nm = std::getenv("LLAMA_NARMER");
+            const bool nm_on = env_nm && env_nm[0] && std::strcmp(env_nm, "0") != 0 && std::strcmp(env_nm, "false") != 0;
+            if (nm_on) {
+                const auto orb_cfg = llama_narmer_orbital_config::from_env(true);
+                const char * env_anc = std::getenv("LLAMA_NARMER_ANCHOR");
+                const size_t anchor_cap = (env_anc && env_anc[0]) ? static_cast<size_t>(std::strtoul(env_anc, nullptr, 10)) : 256u;
+                const char * env_win = std::getenv("LLAMA_NARMER_WINDOW");
+                const size_t window_cap = (env_win && env_win[0]) ? static_cast<size_t>(std::strtoul(env_win, nullptr, 10)) : 1024u;
+                const size_t trigger_len = anchor_cap + window_cap;
+
+                if (orb_cfg.enabled && task.tokens.size() > trigger_len) {
+                    llama_tokens all_toks = task.tokens.get_text_tokens();
+                    const size_t n_all = all_toks.size();
+                    const size_t anchor_end = std::min(anchor_cap, n_all);
+                    size_t tail_start = n_all > 192u ? n_all - 192u : anchor_end;
+                    if (slot.prompt.last_user_pos > static_cast<int32_t>(anchor_end) &&
+                        static_cast<size_t>(slot.prompt.last_user_pos) < n_all) {
+                        tail_start = static_cast<size_t>(slot.prompt.last_user_pos);
+                    }
+                    if (tail_start > anchor_end + 64u && n_all > tail_start) {
+                        llama_tokens body_toks(all_toks.begin() + anchor_end, all_toks.begin() + tail_start);
+                        // for raw completions without chat spans, focus BM25 query on the last ~64 tokens
+                        const size_t query_start = (slot.prompt.last_user_pos > static_cast<int32_t>(anchor_end))
+                            ? tail_start
+                            : (n_all > 64u ? n_all - 64u : tail_start);
+                        llama_tokens query_toks(all_toks.begin() + query_start, all_toks.end());
+
+                        const std::string body_text  = common_detokenize(ctx_tgt, body_toks, /*special=*/false);
+                        const std::string query_text = common_detokenize(ctx_tgt, query_toks, /*special=*/false);
+
+                        llama_narmer_orbital orbital(orb_cfg);
+                        const size_t n_chunks = orbital.ingest_text(body_text, anchor_end, body_toks.size());
+                        const std::string recalled = orbital.recall_block(query_text);
+                        if (!recalled.empty()) {
+                            llama_tokens rec_toks = common_tokenize(ctx_tgt, recalled, /*add_special=*/false, /*parse_special=*/false);
+                            const size_t hard_cap = std::max<size_t>(orb_cfg.recalled_cap, 1024u);
+                            if (rec_toks.size() > hard_cap) {
+                                rec_toks.resize(hard_cap);
+                            }
+                            if (!rec_toks.empty()) {
+                                llama_tokens new_toks;
+                                new_toks.reserve(n_all + rec_toks.size());
+                                // inject right before the query/tail so recalled tokens stay in the exact window
+                                new_toks.insert(new_toks.end(), all_toks.begin(), all_toks.begin() + query_start);
+                                new_toks.insert(new_toks.end(), rec_toks.begin(), rec_toks.end());
+                                new_toks.insert(new_toks.end(), all_toks.begin() + query_start, all_toks.end());
+                                task.tokens.clear();
+                                task.tokens.insert(new_toks);
+                                SLT_INF(slot, "narmer tier-2: indexed %zu chunks from %zu body tokens, injected %zu recalled tokens (head=%.80s)\n",
+                                        n_chunks, body_toks.size(), rec_toks.size(), recalled.c_str());
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());

@@ -427,11 +427,141 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (narmer) {
+        narmer->reset();
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+}
+
+void llama_kv_cache::set_narmer(std::unique_ptr<llama_narmer_field> field) {
+    narmer = std::move(field);
+}
+
+llama_narmer_field * llama_kv_cache::get_narmer() const {
+    return narmer.get();
+}
+
+bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
+    if (!narmer || !narmer->is_ready() || n_stream != 1) {
+        return true;
+    }
+
+    auto & cells = v_cells[0];
+    if (cells.get_used() == 0) {
+        return true;
+    }
+
+    const uint32_t kv_size  = get_size();
+    const auto & cfg        = narmer->config();
+    const uint32_t used_end = cells.used_max_p1();
+
+    if (used_end + needed_tokens <= kv_size && used_end <= cfg.frame_cap()) {
+        return true;
+    }
+
+    const uint32_t anchor_cap   = cfg.anchor_cap;
+    const uint32_t evict_start  = anchor_cap + narmer->gist_count();
+    if (used_end <= evict_start) {
+        return true;
+    }
+
+    const uint32_t avail = used_end - evict_start;
+    // keep at least a tiny tail so window_min_pos is always defined
+    const uint32_t min_keep = std::min<uint32_t>(avail, 64u);
+    if (avail <= min_keep) {
+        return true;
+    }
+
+    const uint32_t target_after = (kv_size > needed_tokens) ? std::min(cfg.frame_cap(), kv_size - needed_tokens) : cfg.frame_cap();
+    const uint32_t gist_growth  = (cfg.gist_cap > narmer->gist_count()) ? (cfg.gist_cap - narmer->gist_count()) : 0u;
+    const uint32_t overflow     = (used_end + gist_growth > target_after) ? (used_end + gist_growth - target_after) : 0u;
+    if (overflow == 0u) {
+        return true;
+    }
+
+    const uint32_t evict_count = std::min(avail - min_keep, std::max(cfg.bridge_cap, overflow));
+    if (evict_count == 0u) {
+        return true;
+    }
+
+    // verify evicted cells are occupied and contiguous in slot order
+    std::vector<float> evict_pos(evict_count);
+    for (uint32_t i = 0; i < evict_count; ++i) {
+        const uint32_t slot = evict_start + i;
+        if (cells.is_empty(slot)) {
+            LLAMA_LOG_WARN("narmer: non-contiguous gap at slot %u during compaction, skipping\n", slot);
+            return false;
+        }
+        evict_pos[i] = static_cast<float>(cells.pos_get(slot));
+    }
+
+    const uint32_t tail_src = evict_start + evict_count;
+    const int32_t window_min_pos = cells.pos_get(tail_src);
+    const uint64_t evict_true_pos_start = static_cast<uint64_t>(std::max<int32_t>(0, cells.pos_get(evict_start)));
+
+    std::vector<ggml_tensor *> k_tensors;
+    std::vector<ggml_tensor *> v_tensors;
+    k_tensors.reserve(layers.size());
+    v_tensors.reserve(layers.size());
+    for (const auto & layer : layers) {
+        k_tensors.push_back(layer.k);
+        v_tensors.push_back(layer.v);
+    }
+
+    if (!narmer->compact(k_tensors, v_tensors, evict_start, evict_count, used_end,
+            evict_pos.data(), evict_true_pos_start, window_min_pos)) {
+        return false;
+    }
+
+    // record surviving exact tail metadata before updating cells
+    const uint32_t tail_cnt = (used_end > tail_src) ? (used_end - tail_src) : 0u;
+    std::vector<llama_pos>    tail_pos(tail_cnt);
+    std::vector<llama_seq_id> tail_seq(tail_cnt);
+    for (uint32_t i = 0; i < tail_cnt; ++i) {
+        const uint32_t slot = tail_src + i;
+        tail_pos[i] = cells.pos_get(slot);
+        tail_seq[i] = cells.is_empty(slot) ? -1 : cells.seq_get(slot);
+    }
+
+    // clear [anchor_cap, used_end)
+    for (uint32_t slot = anchor_cap; slot < used_end; ++slot) {
+        if (!cells.is_empty(slot)) {
+            cells.rm(slot);
+        }
+    }
+
+    // populate gist slots [anchor_cap, anchor_cap + new_gist)
+    const uint32_t new_gist = narmer->gist_count();
+    for (uint32_t w = 0; w < new_gist; ++w) {
+        const uint32_t slot = anchor_cap + w;
+        const llama_pos target_pos = std::max<llama_pos>(
+                static_cast<llama_pos>(anchor_cap + w),
+                window_min_pos - static_cast<llama_pos>(new_gist - w));
+        cells.pos_set(slot, target_pos);
+        cells.seq_add(slot, 0);
+    }
+
+    // populate shifted exact tail [anchor_cap + new_gist, anchor_cap + new_gist + tail_cnt)
+    const uint32_t dst_tail = anchor_cap + new_gist;
+    for (uint32_t i = 0; i < tail_cnt; ++i) {
+        if (tail_pos[i] >= 0 && tail_seq[i] >= 0) {
+            cells.pos_set(dst_tail + i, tail_pos[i]);
+            cells.seq_add(dst_tail + i, tail_seq[i]);
+        }
+    }
+
+    v_heads[0] = dst_tail + tail_cnt;
+
+    LLAMA_LOG_DEBUG("narmer: compacted %u slots -> %u gist wells, %u tail kept, head=%u (merges=%llu)\n",
+            evict_count, new_gist, tail_cnt, v_heads[0],
+            static_cast<unsigned long long>(narmer->total_merges()));
+
+    return true;
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -783,6 +913,14 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    if (narmer && !ubatches.empty()) {
+        uint32_t total_tok = 0;
+        for (const auto & ub : ubatches) {
+            total_tok += ub.n_tokens;
+        }
+        narmer_compact_if_needed(total_tok);
+    }
+
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {
@@ -1711,6 +1849,8 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    const llama_narmer_field * narmer;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1868,6 +2008,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 if (alibi) {
                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                } else if (args.narmer) {
+                    const float bias = args.narmer->slot_attn_bias(static_cast<uint32_t>(j));
+                    data[idst + c] = (bias != 0.0f) ? llama_cast<T>(bias) : mask_keep;
                 } else {
                     data[idst + c] = mask_keep;
                 }
@@ -1978,6 +2121,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.narmer           =*/ narmer.get(),
         };
 
         if (dst->type == GGML_TYPE_F16) {

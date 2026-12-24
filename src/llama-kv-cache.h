@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-narmer.h"
 
 #include <unordered_map>
 #include <vector>
@@ -274,6 +275,10 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    void set_narmer(std::unique_ptr<llama_narmer_field> field);
+    llama_narmer_field * get_narmer() const;
+    bool narmer_compact_if_needed(uint32_t needed_tokens);
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -353,6 +358,8 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    std::unique_ptr<llama_narmer_field> narmer;
 
     size_t total_size() const;
 

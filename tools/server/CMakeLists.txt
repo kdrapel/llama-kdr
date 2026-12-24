@@ -29,6 +29,7 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    ${PROJECT_SOURCE_DIR}/src/llama-narmer-orbital.cpp
 )
 
 if (BUILD_SHARED_LIBS)

@@ -3,9 +3,11 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-narmer.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 
 //
 // llama_kv_cache_iswa
@@ -66,18 +68,54 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return  model.hparams.is_swa(il);
     };
 
-    const uint32_t size_base = kv_size;
+    uint32_t size_base = kv_size;
+    ggml_type type_k_base = type_k;
+    ggml_type type_v_base = type_v;
+
+    // optional Tier-1 narmer fixed-frame KV cache for non-SWA global layers
+    llama_narmer_config narmer_cfg = llama_narmer_config::from_env(n_ubatch);
+    // allow full -b 2048 prefill batches without multi-ubatch compaction stalls
+    if (narmer_cfg.enabled) {
+        const char * env_hr = std::getenv("LLAMA_NARMER_HEADROOM");
+        if (!env_hr || !env_hr[0]) {
+            narmer_cfg.ubatch_headroom = std::max(narmer_cfg.ubatch_headroom, 2048u);
+        }
+    }
+    uint32_t n_base_layers = 0;
+    for (int32_t il = 0; il < (int32_t) hparams.n_layer(); ++il) {
+        if (filter_base(il)) {
+            ++n_base_layers;
+        }
+    }
+
+    const bool use_narmer =
+        narmer_cfg.enabled &&
+        n_base_layers > 0 &&
+        !no_alloc &&
+        !unified &&
+        n_seq_max == 1 &&
+        !v_trans &&
+        !hparams.is_mla() &&
+        kv_size > narmer_cfg.total_cells();
+
+    if (use_narmer) {
+        size_base   = narmer_cfg.total_cells();
+        type_k_base = GGML_TYPE_F16;
+        type_v_base = GGML_TYPE_F16;
+        LLAMA_LOG_INFO("%s: narmer enabled for non-SWA KV cache: %u -> %u cells (F16), SWA stays %s/%s\n",
+                __func__, kv_size, size_base, ggml_type_name(type_k), ggml_type_name(type_v));
+    }
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    uint32_t size_swa = GGML_PAD(std::min(kv_size, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
         LLAMA_LOG_WARN("%s: using full-size SWA cache (ref: %s)\n",
                 __func__, "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
 
-        size_swa = size_base;
+        size_swa = kv_size;
     }
 
     LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
@@ -93,9 +131,24 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     }
 
     kv_base = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, type_k_base, type_v_base,
             v_trans, offload, unified, size_base, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+
+    if (use_narmer && kv_base->get_layer_ids().size() > 0) {
+        const uint32_t n_gl = (uint32_t) kv_base->get_layer_ids().size();
+        const uint32_t il0  = kv_base->get_layer_ids()[0];
+        const uint32_t n_kv = hparams.n_head_kv(il0);
+        const uint32_t hd   = hparams.n_embd_head_k(il0);
+        const uint32_t rdim = hparams.n_rot(il0);
+        const uint32_t rlay = (hparams.rope_type == LLAMA_ROPE_TYPE_NEOX) ? 0u : 1u;
+        const float fbase   = hparams.rope_freq_base_train;
+        const float fscale  = hparams.rope_freq_scale_train;
+        auto field = std::make_unique<llama_narmer_field>(narmer_cfg, n_gl, n_kv, hd, rdim, rlay, fbase, fscale);
+        if (field->is_ready()) {
+            kv_base->set_narmer(std::move(field));
+        }
+    }
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 

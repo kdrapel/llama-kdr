@@ -37,6 +37,7 @@ set(LLAMA_CORE_SOURCES
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp
+    llama-narmer.cpp
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp
@@ -72,6 +73,29 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+
+set(NARMER_HIP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/narmer/narmer_field.hip")
+if (GGML_HIP AND EXISTS "${NARMER_HIP_SRC}")
+    find_package(hip REQUIRED)
+    set(NARMER_HIP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/narmer_field_hip.obj")
+    if (CMAKE_HIP_ARCHITECTURES)
+        list(GET CMAKE_HIP_ARCHITECTURES 0 NARMER_HIP_ARCH)
+    else()
+        set(NARMER_HIP_ARCH "gfx1200")
+    endif()
+    add_custom_command(
+        OUTPUT "${NARMER_HIP_OBJ}"
+        COMMAND hipcc --offload-arch=${NARMER_HIP_ARCH} -O3 -DNDEBUG -D_DLL -D_MT -Xclang --dependent-lib=msvcrt -c "${NARMER_HIP_SRC}" -o "${NARMER_HIP_OBJ}"
+        DEPENDS "${NARMER_HIP_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/narmer/narmer_common.h"
+        COMMENT "Compiling narmer Tier-1 HIP kernels for ${NARMER_HIP_ARCH}"
+        VERBATIM
+    )
+    add_custom_target(narmer_hip_obj DEPENDS "${NARMER_HIP_OBJ}")
+    add_dependencies(llama narmer_hip_obj)
+    target_sources(llama PRIVATE "${NARMER_HIP_OBJ}")
+    target_compile_definitions(llama PRIVATE LLAMA_USE_NARMER)
+    target_link_libraries(llama PRIVATE hip::host)
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
