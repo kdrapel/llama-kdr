@@ -127,6 +127,7 @@ private:
     uint32_t rotary_dim  = 0;
     uint32_t rope_layout = 0;
     uint32_t well_stride = 0;
+    uint32_t kv_cells    = 0;
 
     float    freq_base   = 10000.0f;
     float    freq_scale  = 1.0f;

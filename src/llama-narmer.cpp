@@ -197,9 +197,10 @@ llama_narmer_field::llama_narmer_field(
     rotary_dim(rotary_dim),
     rope_layout(rope_layout),
     well_stride(cfg.gist_cap + cfg.bridge_cap),
+    kv_cells(cfg.total_cells()),
     freq_base(freq_base),
     freq_scale(freq_scale),
-    host_slot_bias(cfg.total_cells(), 0.0f) {
+    host_slot_bias(kv_cells, 0.0f) {
     ready = (num_heads > 0 && head_dim > 0 && rotary_dim > 0 && well_stride >= cfg.gist_cap);
     if (ready) {
         LLAMA_LOG_INFO("narmer: Tier-1 enabled (layers=%u, kv_heads=%u, head_dim=%u, rot=%u, layout=%u, "
@@ -305,7 +306,7 @@ bool llama_narmer_field::ensure_device_buffers(
         const size_t total_wells = static_cast<size_t>(num_heads) * well_stride;
         const size_t vec_bytes   = total_wells * head_dim * sizeof(float);
         const size_t half_rot    = rotary_dim / 2u;
-        const size_t total_cells = cfg.total_cells();
+        const size_t total_cells = kv_cells;
 
         bool ok = true;
         ok = ok && hip_check(hipMalloc(&d_layer_k_ptrs, n_layers * sizeof(void *)), "alloc d_layer_k_ptrs");
@@ -494,7 +495,7 @@ bool llama_narmer_field::compact(
 
     // Materialize active_wells into [anchor_cap, anchor_cap + active_wells) with forward-RoPE
     // positions ending at gist_pos_limit so the recalled band stays clear.
-    const uint32_t bias_stride = cfg.total_cells();
+    const uint32_t bias_stride = kv_cells;
     if (active_wells > 0) {
         const int32_t gist_limit = gist_pos_limit(window_min_pos);
         std::vector<float> delta_pos(active_wells);
@@ -625,9 +626,10 @@ llama_narmer_field::llama_narmer_field(
     rotary_dim(rotary_dim),
     rope_layout(rope_layout),
     well_stride(cfg.gist_cap + cfg.bridge_cap),
+    kv_cells(cfg.total_cells()),
     freq_base(freq_base),
     freq_scale(freq_scale),
-    host_slot_bias(cfg.total_cells(), 0.0f) {
+    host_slot_bias(kv_cells, 0.0f) {
     LLAMA_LOG_WARN("narmer: built without LLAMA_USE_NARMER (HIP), ignoring LLAMA_NARMER=1\n");
 }
 
