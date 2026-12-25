@@ -146,6 +146,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         const float fscale  = hparams.rope_freq_scale_train;
         auto field = std::make_unique<llama_narmer_field>(narmer_cfg, n_gl, n_kv, hd, rdim, rlay, fbase, fscale);
         if (field->is_ready()) {
+            field->set_swa_window(hparams.n_swa);
             kv_base->set_narmer(std::move(field));
         }
     }
@@ -343,6 +344,54 @@ uint32_t llama_kv_cache_iswa::narmer_anchor_cap() const {
         return nf->config().anchor_cap;
     }
     return 0;
+}
+
+uint32_t llama_kv_cache_iswa::narmer_recalled_cap() const {
+    if (auto * nf = kv_base->get_narmer()) {
+        return nf->config().recalled_cap;
+    }
+    return 0;
+}
+
+void llama_kv_cache_iswa::narmer_clear_recalled() {
+    kv_base->narmer_clear_recalled();
+}
+
+int32_t llama_kv_cache_iswa::narmer_prepare_recalled(uint32_t n_new, uint32_t n_recalled, uint32_t n_total_pos) {
+    return kv_base->narmer_prepare_recalled(n_new, n_recalled, n_total_pos);
+}
+
+bool llama_kv_cache_iswa::narmer_commit_recalled(uint32_t n_recalled, int32_t pos_start) {
+    return kv_base->narmer_commit_recalled(n_recalled, pos_start);
+}
+
+void llama_kv_cache_iswa::narmer_clear_swa_positions(int32_t pos_start, int32_t pos_end) {
+    kv_swa->narmer_remove_pos_range(0, pos_start, pos_end);
+}
+
+bool llama_kv_cache_iswa::narmer_info(
+        uint32_t * layers, uint32_t * kv_heads, uint32_t * head_dim, uint32_t * rotary_dim,
+        uint32_t * rope_layout, float * freq_base, float * freq_scale,
+        uint32_t * gist_cap, uint32_t * recalled_cap, uint32_t * bridge_cap,
+        uint32_t * window_cap, uint32_t * anchor_cap) const {
+    auto * nf = kv_base->get_narmer();
+    if (!nf) {
+        return false;
+    }
+    if (layers)       *layers       = nf->num_layers();
+    if (kv_heads)     *kv_heads     = nf->num_kv_heads();
+    if (head_dim)     *head_dim     = nf->get_head_dim();
+    if (rotary_dim)   *rotary_dim   = nf->get_rotary_dim();
+    if (rope_layout)  *rope_layout  = nf->get_rope_layout();
+    if (freq_base)    *freq_base    = nf->get_freq_base();
+    if (freq_scale)   *freq_scale   = nf->get_freq_scale();
+    const auto & cfg = nf->config();
+    if (gist_cap)     *gist_cap     = cfg.gist_cap;
+    if (recalled_cap) *recalled_cap = cfg.recalled_cap;
+    if (bridge_cap)   *bridge_cap   = cfg.bridge_cap;
+    if (window_cap)   *window_cap   = cfg.window_cap;
+    if (anchor_cap)   *anchor_cap   = cfg.anchor_cap;
+    return true;
 }
 
 //

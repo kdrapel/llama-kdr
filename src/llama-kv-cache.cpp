@@ -429,6 +429,10 @@ void llama_kv_cache::clear(bool data) {
 
     if (narmer) {
         narmer->reset();
+        narmer_layout_ready   = false;
+        narmer_rehydrating    = false;
+        narmer_rehydrate_pos0 = -1;
+        narmer_rehydrate_n    = 0;
     }
 
     if (data) {
@@ -446,26 +450,39 @@ llama_narmer_field * llama_kv_cache::get_narmer() const {
     return narmer.get();
 }
 
-bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
+bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens, bool reserve_recall) {
     if (!narmer || !narmer->is_ready() || n_stream != 1) {
         return true;
     }
 
     auto & cells = v_cells[0];
     if (cells.get_used() == 0) {
+        narmer_layout_ready = false;
         return true;
     }
 
     const uint32_t kv_size  = get_size();
     const auto & cfg        = narmer->config();
     const uint32_t used_end = cells.used_max_p1();
+    const uint32_t anchor_cap = cfg.anchor_cap;
+    const uint32_t tail_base  = cfg.tail_base_slot();
+    const uint32_t need_wmin  = anchor_cap + cfg.gist_cap + cfg.recalled_cap;
 
-    if (used_end + needed_tokens <= kv_size && used_end <= cfg.frame_cap()) {
+    if (used_end <= anchor_cap) {
         return true;
     }
 
-    const uint32_t anchor_cap   = cfg.anchor_cap;
-    const uint32_t evict_start  = anchor_cap + narmer->gist_count();
+    if (narmer_layout_ready && used_end + needed_tokens <= kv_size && used_end <= cfg.frame_cap()) {
+        if (!reserve_recall) {
+            return true;
+        }
+        const int32_t wmin = !cells.is_empty(tail_base) ? cells.pos_get(tail_base) : 0;
+        if (wmin >= static_cast<int32_t>(need_wmin)) {
+            return true;
+        }
+    }
+
+    const uint32_t evict_start = narmer_layout_ready ? tail_base : anchor_cap;
     if (used_end <= evict_start) {
         return true;
     }
@@ -473,20 +490,53 @@ bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
     const uint32_t avail = used_end - evict_start;
     // keep at least a tiny tail so window_min_pos is always defined
     const uint32_t min_keep = std::min<uint32_t>(avail, 64u);
-    if (avail <= min_keep) {
-        return true;
+    const uint32_t target_phys = (kv_size > needed_tokens) ? std::min(cfg.frame_cap(), kv_size - needed_tokens) : cfg.frame_cap();
+    const uint32_t tail_target = (target_phys > tail_base) ? std::min(cfg.window_cap, target_phys - tail_base) : 0u;
+    const uint32_t keep_cap    = std::max<uint32_t>(min_keep, tail_target);
+
+    uint32_t evict_count = (avail > keep_cap) ? (avail - keep_cap) : 0u;
+    if (evict_count > 0) {
+        const uint32_t want = std::max<uint32_t>(cfg.bridge_cap, evict_count);
+        evict_count = std::min<uint32_t>(avail - min_keep, want);
+    } else if (!narmer_layout_ready) {
+        // ensure the shifted tail fits at tail_base even if nothing needs evicting
+        const uint32_t room = (kv_size > tail_base) ? std::min<uint32_t>(cfg.window_cap, kv_size - tail_base) : 0u;
+        if (avail > room) {
+            const uint32_t keep = std::max<uint32_t>(min_keep, room);
+            evict_count = (avail > keep) ? (avail - keep) : 0u;
+        }
     }
 
-    const uint32_t target_after = (kv_size > needed_tokens) ? std::min(cfg.frame_cap(), kv_size - needed_tokens) : cfg.frame_cap();
-    const uint32_t gist_growth  = (cfg.gist_cap > narmer->gist_count()) ? (cfg.gist_cap - narmer->gist_count()) : 0u;
-    const uint32_t overflow     = (used_end + gist_growth > target_after) ? (used_end + gist_growth - target_after) : 0u;
-    if (overflow == 0u) {
-        return true;
+    uint32_t evict_pos_min = 0;
+    if (reserve_recall) {
+        int32_t first_pos = 0;
+        if (narmer_layout_ready && !cells.is_empty(tail_base)) {
+            first_pos = cells.pos_get(tail_base);
+        } else if (!narmer_layout_ready && !cells.is_empty(anchor_cap)) {
+            first_pos = cells.pos_get(anchor_cap);
+        }
+        const int32_t delta = static_cast<int32_t>(need_wmin) - first_pos;
+        if (delta > 0) {
+            evict_pos_min = static_cast<uint32_t>(delta);
+        }
+        if (evict_pos_min > 0) {
+            if (evict_pos_min > avail - min_keep) {
+                return false;
+            }
+            if (evict_count < evict_pos_min) {
+                evict_count = evict_pos_min;
+            }
+            if (evict_count > avail - min_keep) {
+                evict_count = avail - min_keep;
+            }
+        }
     }
 
-    const uint32_t evict_count = std::min(avail - min_keep, std::max(cfg.bridge_cap, overflow));
-    if (evict_count == 0u) {
+    if (evict_count == 0 && narmer_layout_ready) {
         return true;
+    }
+    if (evict_count == 0 && tail_base + avail > kv_size) {
+        return false;
     }
 
     // verify evicted cells are occupied and contiguous in slot order
@@ -501,8 +551,14 @@ bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
     }
 
     const uint32_t tail_src = evict_start + evict_count;
-    const int32_t window_min_pos = cells.pos_get(tail_src);
-    const uint64_t evict_true_pos_start = static_cast<uint64_t>(std::max<int32_t>(0, cells.pos_get(evict_start)));
+    int32_t window_min_pos = 0;
+    if (tail_src < used_end) {
+        window_min_pos = cells.pos_get(tail_src);
+    } else if (used_end > 0) {
+        window_min_pos = cells.pos_get(used_end - 1) + 1;
+    }
+    const uint64_t evict_true_pos_start = evict_count > 0 ?
+            static_cast<uint64_t>(std::max<int32_t>(0, cells.pos_get(evict_start))) : 0;
 
     std::vector<ggml_tensor *> k_tensors;
     std::vector<ggml_tensor *> v_tensors;
@@ -513,8 +569,13 @@ bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
         v_tensors.push_back(layer.v);
     }
 
+    int32_t recall_ceil = window_min_pos;
+    if (narmer->get_swa_window() > 0 && used_end > 0 && !cells.is_empty(used_end - 1)) {
+        recall_ceil = std::min(recall_ceil, cells.pos_get(used_end - 1) - static_cast<int32_t>(narmer->get_swa_window()));
+    }
+
     if (!narmer->compact(k_tensors, v_tensors, evict_start, evict_count, used_end,
-            evict_pos.data(), evict_true_pos_start, window_min_pos)) {
+            evict_pos.data(), evict_true_pos_start, recall_ceil)) {
         return false;
     }
 
@@ -528,8 +589,16 @@ bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
         tail_seq[i] = cells.is_empty(slot) ? -1 : cells.seq_get(slot);
     }
 
-    // clear [anchor_cap, used_end)
+    const uint32_t band_start = cfg.recalled_band_start();
+    const uint32_t band_end   = band_start + cfg.recalled_cap;
+    const bool keep_band      = narmer_layout_ready;
+    LLAMA_LOG_DEBUG("narmer: compact evict_start=%u evict_count=%u tail_src=%u tail_cnt=%u used_end=%u wmin=%d new_gist=%u layout=%d\n", evict_start, evict_count, tail_src, tail_cnt, used_end, window_min_pos, narmer->gist_count(), (int) narmer_layout_ready);
+
+    // clear [anchor_cap, used_end), keeping the live recalled band
     for (uint32_t slot = anchor_cap; slot < used_end; ++slot) {
+        if (keep_band && slot >= band_start && slot < band_end) {
+            continue;
+        }
         if (!cells.is_empty(slot)) {
             cells.rm(slot);
         }
@@ -537,17 +606,18 @@ bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
 
     // populate gist slots [anchor_cap, anchor_cap + new_gist)
     const uint32_t new_gist = narmer->gist_count();
+    const int32_t gist_limit = narmer->gist_pos_limit(recall_ceil);
     for (uint32_t w = 0; w < new_gist; ++w) {
         const uint32_t slot = anchor_cap + w;
         const llama_pos target_pos = std::max<llama_pos>(
                 static_cast<llama_pos>(anchor_cap + w),
-                window_min_pos - static_cast<llama_pos>(new_gist - w));
+                gist_limit + 1 - static_cast<llama_pos>(new_gist - w));
         cells.pos_set(slot, target_pos);
         cells.seq_add(slot, 0);
     }
 
-    // populate shifted exact tail [anchor_cap + new_gist, anchor_cap + new_gist + tail_cnt)
-    const uint32_t dst_tail = anchor_cap + new_gist;
+    // populate shifted exact tail at the fixed tail_base
+    const uint32_t dst_tail = tail_base;
     for (uint32_t i = 0; i < tail_cnt; ++i) {
         if (tail_pos[i] >= 0 && tail_seq[i] >= 0) {
             cells.pos_set(dst_tail + i, tail_pos[i]);
@@ -556,12 +626,214 @@ bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens) {
     }
 
     v_heads[0] = dst_tail + tail_cnt;
+    narmer_layout_ready = true;
 
     LLAMA_LOG_DEBUG("narmer: compacted %u slots -> %u gist wells, %u tail kept, head=%u (merges=%llu)\n",
             evict_count, new_gist, tail_cnt, v_heads[0],
             static_cast<unsigned long long>(narmer->total_merges()));
 
     return true;
+}
+
+void llama_kv_cache::narmer_clear_recalled() {
+    if (!narmer || !narmer->is_ready() || n_stream != 1) {
+        return;
+    }
+    auto & cells = v_cells[0];
+    const auto & cfg = narmer->config();
+    if (narmer_rehydrating && narmer_rehydrate_pos0 >= 0 && narmer_rehydrate_n > 0) {
+        const int32_t p0 = narmer_rehydrate_pos0;
+        const int32_t p1 = p0 + static_cast<int32_t>(narmer_rehydrate_n);
+        for (uint32_t slot = 0; slot < cells.size(); ++slot) {
+            if (!cells.is_empty(slot)) {
+                const int32_t pos = cells.pos_get(slot);
+                if (pos >= p0 && pos < p1) {
+                    cells.rm(slot);
+                }
+            }
+        }
+        narmer_rehydrating    = false;
+        narmer_rehydrate_pos0 = -1;
+        narmer_rehydrate_n    = 0;
+    }
+    if (!narmer_layout_ready) {
+        return;
+    }
+    const uint32_t band_start = cfg.recalled_band_start();
+    const uint32_t band_end   = band_start + cfg.recalled_cap;
+    for (uint32_t slot = band_start; slot < band_end && slot < cells.size(); ++slot) {
+        if (!cells.is_empty(slot)) {
+            cells.rm(slot);
+        }
+    }
+    narmer->clear_recalled();
+    const uint32_t tail_base = cfg.tail_base_slot();
+    uint32_t tail_end = tail_base;
+    for (uint32_t slot = cells.size(); slot > tail_base; --slot) {
+        if (!cells.is_empty(slot - 1)) {
+            tail_end = slot;
+            break;
+        }
+    }
+    v_heads[0] = tail_end;
+}
+
+int32_t llama_kv_cache::narmer_prepare_recalled(uint32_t n_new_tokens, uint32_t n_recalled, uint32_t n_total_pos) {
+    GGML_UNUSED(n_new_tokens);
+    if (!narmer || !narmer->is_ready() || n_stream != 1 || n_recalled == 0) {
+        return -1;
+    }
+    const auto & cfg = narmer->config();
+    if (n_recalled > cfg.recalled_cap) {
+        return -1;
+    }
+
+    auto & cells = v_cells[0];
+    if (cells.get_used() == 0) {
+        narmer_layout_ready = false;
+        return -1;
+    }
+
+    // Reserve only n_recalled scratch slots so the exact tail window stays intact during rehydration.
+    if (!narmer_compact_if_needed(n_recalled, true)) {
+        LLAMA_LOG_DEBUG("narmer: prepare_recalled compact failed (used=%u need=%u)\n", v_cells[0].used_max_p1(), n_recalled);
+        return -1;
+    }
+    if (!narmer_layout_ready) {
+        LLAMA_LOG_DEBUG("narmer: prepare_recalled layout not ready\n");
+        return -1;
+    }
+
+    const uint32_t tail_base = cfg.tail_base_slot();
+    const uint32_t used_end = cells.used_max_p1();
+    LLAMA_LOG_DEBUG("narmer: prepare_recalled used_end=%u tail_base=%u tail_empty=%d layout=%d\n", used_end, tail_base, (int) cells.is_empty(tail_base), (int) narmer_layout_ready);
+    int32_t p = -1;
+    if (used_end > tail_base && !cells.is_empty(tail_base)) {
+        int32_t recall_ceil = cells.pos_get(tail_base);
+        if (narmer->get_swa_window() > 0 && !cells.is_empty(used_end - 1)) {
+            recall_ceil = std::min(recall_ceil, cells.pos_get(used_end - 1) - static_cast<int32_t>(narmer->get_swa_window()));
+        }
+        p = recall_ceil - static_cast<int32_t>(n_recalled);
+    } else {
+        p = static_cast<int32_t>(n_total_pos) - static_cast<int32_t>(cfg.window_cap) - static_cast<int32_t>(cfg.recalled_cap);
+    }
+    if (p <= static_cast<int32_t>(cfg.anchor_cap)) {
+        LLAMA_LOG_DEBUG("narmer: prepare_recalled p=%d <= anchor=%u (used_end=%u tail_base=%u)\n", p, cfg.anchor_cap, used_end, tail_base);
+        return -1;
+    }
+
+    // reject if any existing cell outside the old recalled band occupies the target positions
+    const uint32_t band_start = cfg.recalled_band_start();
+    const uint32_t band_end   = band_start + cfg.recalled_cap;
+    for (uint32_t slot = 0; slot < cells.size(); ++slot) {
+        if (slot >= band_start && slot < band_end) {
+            continue;
+        }
+        if (cells.is_empty(slot)) {
+            continue;
+        }
+        const int32_t pos = cells.pos_get(slot);
+        if (pos >= p && pos < p + static_cast<int32_t>(n_recalled)) {
+            LLAMA_LOG_DEBUG("narmer: prepare_recalled collision p=%d n=%u slot=%u pos=%d\n", p, n_recalled, slot, pos);
+            return -1;
+        }
+    }
+
+    narmer_clear_recalled();
+    narmer_rehydrating    = true;
+    narmer_rehydrate_pos0 = p;
+    narmer_rehydrate_n    = n_recalled;
+    return p;
+}
+
+bool llama_kv_cache::narmer_commit_recalled(uint32_t n_recalled, int32_t pos_start) {
+    narmer_rehydrating    = false;
+    narmer_rehydrate_pos0 = -1;
+    narmer_rehydrate_n    = 0;
+    if (!narmer || !narmer->is_ready() || n_stream != 1 || n_recalled == 0 || pos_start < 0) {
+        return false;
+    }
+    const auto & cfg = narmer->config();
+    if (n_recalled > cfg.recalled_cap) {
+        return false;
+    }
+    auto & cells = v_cells[0];
+    const int32_t pos_end = pos_start + static_cast<int32_t>(n_recalled);
+    std::vector<uint32_t> src_slots;
+    src_slots.reserve(n_recalled);
+    for (uint32_t slot = 0; slot < cells.size() && src_slots.size() < n_recalled; ++slot) {
+        if (cells.is_empty(slot)) {
+            continue;
+        }
+        const int32_t pos = cells.pos_get(slot);
+        if (pos >= pos_start && pos < pos_end) {
+            src_slots.push_back(slot);
+        }
+    }
+    if (src_slots.size() != n_recalled) {
+        LLAMA_LOG_WARN("narmer: found %zu/%u decoded recalled slots\n", src_slots.size(), n_recalled);
+        return false;
+    }
+    std::sort(src_slots.begin(), src_slots.end(), [&](uint32_t a, uint32_t b) {
+        return cells.pos_get(a) < cells.pos_get(b);
+    });
+
+    std::vector<ggml_tensor *> k_tensors;
+    std::vector<ggml_tensor *> v_tensors;
+    k_tensors.reserve(layers.size());
+    v_tensors.reserve(layers.size());
+    for (const auto & layer : layers) {
+        k_tensors.push_back(layer.k);
+        v_tensors.push_back(layer.v);
+    }
+
+    const uint32_t band_start = cfg.recalled_band_start();
+    if (!narmer->copy_slots_to_band(k_tensors, v_tensors, src_slots, band_start, n_recalled)) {
+        return false;
+    }
+
+    for (uint32_t s : src_slots) {
+        if (!cells.is_empty(s)) {
+            cells.rm(s);
+        }
+    }
+    for (uint32_t i = 0; i < n_recalled; ++i) {
+        const uint32_t slot = band_start + i;
+        if (!cells.is_empty(slot)) {
+            cells.rm(slot);
+        }
+        cells.pos_set(slot, pos_start + static_cast<int32_t>(i));
+        cells.seq_add(slot, 0);
+    }
+    narmer->set_recalled(n_recalled, pos_start);
+
+    // Pull v_heads[0] back to the true end of the exact tail so no gap is left where scratch slots lived.
+    const uint32_t tail_base = cfg.tail_base_slot();
+    uint32_t tail_end = tail_base;
+    for (uint32_t slot = cells.size(); slot > tail_base; --slot) {
+        if (!cells.is_empty(slot - 1)) {
+            tail_end = slot;
+            break;
+        }
+    }
+    v_heads[0] = tail_end;
+    return true;
+}
+
+void llama_kv_cache::narmer_remove_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (n_stream != 1) {
+        return;
+    }
+    auto & cells = v_cells[0];
+    auto & head  = v_heads[0];
+    for (uint32_t slot = 0; slot < cells.size(); ++slot) {
+        if (!cells.is_empty(slot) && cells.seq_has(slot, seq_id) && cells.pos_in(slot, p0, p1)) {
+            const bool freed = cells.seq_rm(slot, seq_id);
+            if (freed && slot < head) {
+                head = slot;
+            }
+        }
+    }
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -599,12 +871,36 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         if (hits_gist) {
             LLAMA_LOG_DEBUG("narmer: seq_rm [%d, %d) overlapped gist slots, resetting field\n", p0, p1);
             narmer->reset();
+            narmer_layout_ready   = false;
+            narmer_rehydrating    = false;
+            narmer_rehydrate_pos0 = -1;
+            narmer_rehydrate_n    = 0;
             for (uint32_t slot = anchor_cap; slot < cells.size(); ++slot) {
                 if (!v_cells[0].is_empty(slot)) {
                     v_cells[0].rm(slot);
                 }
             }
             v_heads[0] = std::min<uint32_t>(v_heads[0], anchor_cap);
+        }
+    }
+
+    // if seq_rm touches the live recalled band, clear the whole band
+    if (narmer && narmer->is_ready() && narmer->recalled_count() > 0 && n_stream == 1) {
+        const auto & cells = v_cells[0];
+        const auto & cfg = narmer->config();
+        const uint32_t band_start = cfg.recalled_band_start();
+        const uint32_t band_end   = band_start + narmer->recalled_count();
+        bool hits_recalled = false;
+        for (uint32_t slot = band_start; slot < band_end && slot < cells.size(); ++slot) {
+            if (!cells.is_empty(slot) && cells.pos_in(slot, p0, p1) &&
+                    (seq_id == -1 || cells.seq_has(slot, seq_id))) {
+                hits_recalled = true;
+                break;
+            }
+        }
+        if (hits_recalled) {
+            LLAMA_LOG_DEBUG("narmer: seq_rm [%d, %d) overlapped recalled band, clearing\n", p0, p1);
+            narmer_clear_recalled();
         }
     }
 
@@ -940,7 +1236,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
-    if (narmer && !ubatches.empty()) {
+    if (narmer && !narmer_rehydrating && !ubatches.empty()) {
         uint32_t total_tok = 0;
         for (const auto & ub : ubatches) {
             total_tok += ub.n_tokens;

@@ -93,6 +93,12 @@ public:
     void     set_narmer_anchor(uint32_t anchor_cap) override;
     uint32_t narmer_frame_cap()  const override;
     uint32_t narmer_anchor_cap() const override;
+    uint32_t narmer_recalled_cap() const override;
+    void     narmer_clear_recalled() override;
+    int32_t  narmer_prepare_recalled(uint32_t n_new, uint32_t n_recalled, uint32_t n_total_pos) override;
+    bool     narmer_commit_recalled(uint32_t n_recalled, int32_t pos_start) override;
+    void     narmer_clear_swa_positions(int32_t pos_start, int32_t pos_end) override;
+    bool     narmer_info(uint32_t * layers, uint32_t * kv_heads, uint32_t * head_dim, uint32_t * rotary_dim, uint32_t * rope_layout, float * freq_base, float * freq_scale, uint32_t * gist_cap, uint32_t * recalled_cap, uint32_t * bridge_cap, uint32_t * window_cap, uint32_t * anchor_cap) const override;
 
 private:
     const bool unified;

@@ -858,10 +858,23 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Decode tokens into free KV slots without requiring consecutive positions after seq_pos_max.
+    LLAMA_API int32_t  llama_narmer_decode_recalled(struct llama_context * ctx, struct llama_batch batch);
+
     // Narmer fixed-frame KV helpers (no-ops when narmer is inactive)
     LLAMA_API void     llama_memory_set_narmer_anchor(llama_memory_t mem, uint32_t anchor_cap);
     LLAMA_API uint32_t llama_memory_narmer_frame_cap (llama_memory_t mem);
     LLAMA_API uint32_t llama_memory_narmer_anchor_cap(llama_memory_t mem);
+    LLAMA_API uint32_t llama_memory_narmer_recalled_cap(llama_memory_t mem);
+    LLAMA_API void     llama_memory_narmer_clear_recalled(llama_memory_t mem);
+    LLAMA_API int32_t  llama_memory_narmer_prepare_recalled(llama_memory_t mem, uint32_t n_new_tokens, uint32_t n_recalled, uint32_t n_total_pos);
+    LLAMA_API bool     llama_memory_narmer_commit_recalled(llama_memory_t mem, uint32_t n_recalled, int32_t pos_start);
+    LLAMA_API void     llama_memory_narmer_clear_swa_positions(llama_memory_t mem, int32_t pos_start, int32_t pos_end);
+    LLAMA_API bool     llama_memory_narmer_info(llama_memory_t mem, uint32_t * layers, uint32_t * kv_heads,
+                                                uint32_t * head_dim, uint32_t * rotary_dim, uint32_t * rope_layout,
+                                                float * freq_base, float * freq_scale, uint32_t * gist_cap,
+                                                uint32_t * recalled_cap, uint32_t * bridge_cap,
+                                                uint32_t * window_cap, uint32_t * anchor_cap);
 
     //
     // State / sessions

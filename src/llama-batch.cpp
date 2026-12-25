@@ -535,7 +535,7 @@ bool llama_batch_allocr::init(
 
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
-            if (p0 >= 0) {
+            if (p0 >= 0 && !batch_inp.allow_nonconsecutive_positions) {
                 bool ok = true;
 
                 if (seq_pos_min(s) != p0 + 1) {

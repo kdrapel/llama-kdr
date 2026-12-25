@@ -45,6 +45,7 @@ llama_narmer_config llama_narmer_config::from_env(uint32_t n_ubatch) {
     cfg.anchor_auto     = !(env_anc && env_anc[0]);
     cfg.anchor_cap      = getenv_u32("LLAMA_NARMER_ANCHOR", cfg.anchor_cap);
     cfg.gist_cap        = getenv_u32("LLAMA_NARMER_GIST",   cfg.gist_cap);
+    cfg.recalled_cap    = getenv_u32("LLAMA_NARMER_RECALLED", cfg.recalled_cap);
     cfg.bridge_cap      = getenv_u32("LLAMA_NARMER_BRIDGE", cfg.bridge_cap);
     cfg.window_cap      = getenv_u32("LLAMA_NARMER_WINDOW", cfg.window_cap);
     cfg.ubatch_headroom = std::max(n_ubatch, 2048u);
@@ -56,6 +57,9 @@ llama_narmer_config llama_narmer_config::from_env(uint32_t n_ubatch) {
 
     if (cfg.gist_cap < 16u) {
         cfg.gist_cap = 16u;
+    }
+    if (cfg.recalled_cap < 16u) {
+        cfg.recalled_cap = 16u;
     }
     if (cfg.bridge_cap < 16u) {
         cfg.bridge_cap = 16u;
@@ -199,9 +203,9 @@ llama_narmer_field::llama_narmer_field(
     ready = (num_heads > 0 && head_dim > 0 && rotary_dim > 0 && well_stride >= cfg.gist_cap);
     if (ready) {
         LLAMA_LOG_INFO("narmer: Tier-1 enabled (layers=%u, kv_heads=%u, head_dim=%u, rot=%u, layout=%u, "
-                "anchor=%u, gist=%u, bridge=%u, window=%u, total_cells=%u, freq_base=%.1f, freq_scale=%.4f)\n",
+                "anchor=%u, gist=%u, recalled=%u, bridge=%u, window=%u, total_cells=%u, freq_base=%.1f, freq_scale=%.4f)\n",
                 n_layers, n_kv_heads, head_dim, rotary_dim, rope_layout,
-                cfg.anchor_cap, cfg.gist_cap, cfg.bridge_cap, cfg.window_cap,
+                cfg.anchor_cap, cfg.gist_cap, cfg.recalled_cap, cfg.bridge_cap, cfg.window_cap,
                 cfg.total_cells(), freq_base, freq_scale);
     }
 }
@@ -212,17 +216,41 @@ llama_narmer_field::~llama_narmer_field() {
 
 void llama_narmer_field::reset() {
     active_wells = 0;
+    recalled_n   = 0;
+    recalled_pos0 = -1;
     n_merges = 0;
     std::fill(host_slot_bias.begin(), host_slot_bias.end(), 0.0f);
+}
+
+void llama_narmer_field::set_recalled(uint32_t n, int32_t pos_start) {
+    recalled_n    = n;
+    recalled_pos0 = n > 0 ? pos_start : -1;
+    const uint32_t band_start = cfg.recalled_band_start();
+    for (uint32_t i = 0; i < n && band_start + i < host_slot_bias.size(); ++i) {
+        host_slot_bias[band_start + i] = 0.0f;
+    }
+}
+
+void llama_narmer_field::clear_recalled() {
+    recalled_n    = 0;
+    recalled_pos0 = -1;
+}
+
+int32_t llama_narmer_field::gist_pos_limit(int32_t window_min_pos) const {
+    int32_t limit = window_min_pos - static_cast<int32_t>(cfg.recalled_cap) - 1;
+    if (recalled_n > 0 && recalled_pos0 >= 0) {
+        limit = std::min(limit, recalled_pos0 - 1);
+    }
+    return limit;
 }
 
 void llama_narmer_field::set_anchor_cap(uint32_t new_anchor_cap, uint32_t kv_size) {
     if (!cfg.anchor_auto || active_wells > 0 || n_merges > 0) {
         return;
     }
-    // leave room for gist + bridge + at least 512 exact window + ubatch headroom
-    const uint32_t reserved = cfg.gist_cap + cfg.bridge_cap + 512u + cfg.ubatch_headroom;
-    const uint32_t max_anc  = (kv_size > reserved) ? std::min<uint32_t>(3072u, kv_size - reserved) : 256u;
+    // leave room for gist + recalled + bridge + at least 512 exact window + ubatch headroom
+    const uint32_t reserved = cfg.gist_cap + cfg.recalled_cap + cfg.bridge_cap + 512u + cfg.ubatch_headroom;
+    const uint32_t max_anc  = (kv_size > reserved) ? std::min<uint32_t>(12288u, kv_size - reserved) : 256u;
     const uint32_t clamped  = std::max<uint32_t>(256u, std::min(new_anchor_cap, max_anc));
     if (clamped != cfg.anchor_cap) {
         cfg.anchor_cap = clamped;
@@ -352,7 +380,7 @@ bool llama_narmer_field::compact(
         const float * evict_stored_pos,
         uint64_t evict_true_pos_start,
         int32_t  window_min_pos) {
-    if (!ready || evict_count == 0 || k_tensors.size() != n_layers || v_tensors.size() != n_layers) {
+    if (!ready || k_tensors.size() != n_layers || v_tensors.size() != n_layers) {
         return false;
     }
 
@@ -451,7 +479,7 @@ bool llama_narmer_field::compact(
             }
             shift_stage_bytes = copy_bytes;
         }
-        const uint32_t dst_slot = cfg.anchor_cap + active_wells;
+        const uint32_t dst_slot = cfg.tail_base_slot();
         for (uint32_t i = 0; i < n_layers; ++i) {
             uint8_t * kb = static_cast<uint8_t *>(k_tensors[i]->data);
             uint8_t * vb = static_cast<uint8_t *>(v_tensors[i]->data);
@@ -465,49 +493,116 @@ bool llama_narmer_field::compact(
     }
 
     // Materialize active_wells into [anchor_cap, anchor_cap + active_wells) with forward-RoPE
-    // positions ending right before window_min_pos.
-    std::vector<float> delta_pos(active_wells);
-    for (uint32_t w = 0; w < active_wells; ++w) {
-        const int32_t target_pos = std::max<int32_t>(
-                static_cast<int32_t>(cfg.anchor_cap + w),
-                window_min_pos - static_cast<int32_t>(active_wells - w));
-        delta_pos[w] = static_cast<float>(target_pos);
-    }
-    if (!hip_check(hipMemcpy(d_delta_pos, delta_pos.data(), active_wells * sizeof(float), hipMemcpyHostToDevice), "upload delta_pos")) {
-        return false;
-    }
-
+    // positions ending at gist_pos_limit so the recalled band stays clear.
     const uint32_t bias_stride = cfg.total_cells();
-    if (!hip_check(nm_hip_launch_materialize_wells_to_kv_cache_batched(
-            d_k_pre, d_v_wells, d_mass, d_delta_pos, d_inv_freq,
-            d_layer_k_ptrs, d_layer_v_ptrs, d_attn_bias,
-            n_layers, n_kv_heads, kv_slot_stride, kv_head_stride, kv_dtype_f16,
-            well_stride, 0u, cfg.anchor_cap, active_wells, bias_stride, 0.0f,
-            head_dim, rotary_dim, rope_layout, cfg.mass_bias_alpha, cfg.mass_bias_max, nullptr),
-            "materialize_wells_to_kv_cache_batched")) {
-        return false;
-    }
-
-    // Compute mean attn_bias across all (layer, kv_head) for each gist slot
-    std::vector<float> all_bias(static_cast<size_t>(num_heads) * bias_stride);
-    if (!hip_check(hipMemcpy(all_bias.data(), d_attn_bias, all_bias.size() * sizeof(float), hipMemcpyDeviceToHost), "download attn_bias")) {
-        return false;
-    }
-    if (!hip_check(hipDeviceSynchronize(), "post-compact sync")) {
-        return false;
-    }
-
-    std::fill(host_slot_bias.begin(), host_slot_bias.end(), 0.0f);
-    const float inv_h = 1.0f / static_cast<float>(num_heads);
-    for (uint32_t w = 0; w < active_wells; ++w) {
-        const uint32_t slot = cfg.anchor_cap + w;
-        float sum = 0.0f;
-        for (uint32_t h = 0; h < num_heads; ++h) {
-            sum += all_bias[static_cast<size_t>(h) * bias_stride + slot];
+    if (active_wells > 0) {
+        const int32_t gist_limit = gist_pos_limit(window_min_pos);
+        std::vector<float> delta_pos(active_wells);
+        for (uint32_t w = 0; w < active_wells; ++w) {
+            const int32_t target_pos = std::max<int32_t>(
+                    static_cast<int32_t>(cfg.anchor_cap + w),
+                    gist_limit + 1 - static_cast<int32_t>(active_wells - w));
+            delta_pos[w] = static_cast<float>(target_pos);
         }
-        host_slot_bias[slot] = sum * inv_h;
+        if (!hip_check(hipMemcpy(d_delta_pos, delta_pos.data(), active_wells * sizeof(float), hipMemcpyHostToDevice), "upload delta_pos")) {
+            return false;
+        }
+
+        if (!hip_check(nm_hip_launch_materialize_wells_to_kv_cache_batched(
+                d_k_pre, d_v_wells, d_mass, d_delta_pos, d_inv_freq,
+                d_layer_k_ptrs, d_layer_v_ptrs, d_attn_bias,
+                n_layers, n_kv_heads, kv_slot_stride, kv_head_stride, kv_dtype_f16,
+                well_stride, 0u, cfg.anchor_cap, active_wells, bias_stride, 0.0f,
+                head_dim, rotary_dim, rope_layout, cfg.mass_bias_alpha, cfg.mass_bias_max, nullptr),
+                "materialize_wells_to_kv_cache_batched")) {
+            return false;
+        }
+
+        // Compute mean attn_bias across all (layer, kv_head) for each gist slot
+        std::vector<float> all_bias(static_cast<size_t>(num_heads) * bias_stride);
+        if (!hip_check(hipMemcpy(all_bias.data(), d_attn_bias, all_bias.size() * sizeof(float), hipMemcpyDeviceToHost), "download attn_bias")) {
+            return false;
+        }
+        if (!hip_check(hipDeviceSynchronize(), "post-compact sync")) {
+            return false;
+        }
+
+        std::fill(host_slot_bias.begin(), host_slot_bias.end(), 0.0f);
+        const float inv_h = 1.0f / static_cast<float>(num_heads);
+        for (uint32_t w = 0; w < active_wells; ++w) {
+            const uint32_t slot = cfg.anchor_cap + w;
+            float sum = 0.0f;
+            for (uint32_t h = 0; h < num_heads; ++h) {
+                sum += all_bias[static_cast<size_t>(h) * bias_stride + slot];
+            }
+            host_slot_bias[slot] = sum * inv_h;
+        }
     }
 
+    return true;
+}
+
+bool llama_narmer_field::copy_slots_to_band(
+        const std::vector<ggml_tensor *> & k_tensors,
+        const std::vector<ggml_tensor *> & v_tensors,
+        const std::vector<uint32_t> & src_slots,
+        uint32_t band_start,
+        uint32_t n) {
+    if (!ready || n == 0 || src_slots.size() < n || k_tensors.size() != n_layers || v_tensors.size() != n_layers) {
+        return false;
+    }
+    if (!ensure_device_buffers(k_tensors, v_tensors)) {
+        return false;
+    }
+    if (!hip_check(hipDeviceSynchronize(), "pre-recall sync")) {
+        return false;
+    }
+
+    const uint32_t kv_slot_stride = n_kv_heads * head_dim;
+    const size_t row_bytes = static_cast<size_t>(kv_slot_stride) * sizeof(uint16_t);
+    const size_t stage_bytes = static_cast<size_t>(n) * row_bytes;
+    if (stage_bytes > shift_stage_bytes) {
+        if (d_shift_stage) (void)hipFree(d_shift_stage);
+        if (!hip_check(hipMalloc(&d_shift_stage, stage_bytes), "alloc recall stage")) {
+            d_shift_stage = nullptr;
+            shift_stage_bytes = 0;
+            return false;
+        }
+        shift_stage_bytes = stage_bytes;
+    }
+
+    uint8_t * stage = static_cast<uint8_t *>(d_shift_stage);
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        uint8_t * kb = static_cast<uint8_t *>(k_tensors[l]->data) + static_cast<size_t>(band_start) * row_bytes;
+        uint8_t * vb = static_cast<uint8_t *>(v_tensors[l]->data) + static_cast<size_t>(band_start) * row_bytes;
+
+        const uint8_t * src_k = static_cast<const uint8_t *>(k_tensors[l]->data);
+        const uint8_t * src_v = static_cast<const uint8_t *>(v_tensors[l]->data);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!hip_check(hipMemcpyAsync(stage + static_cast<size_t>(i) * row_bytes,
+                    src_k + static_cast<size_t>(src_slots[i]) * row_bytes, row_bytes, hipMemcpyDeviceToDevice, nullptr), "stage recall k")) {
+                return false;
+            }
+        }
+        if (!hip_check(hipMemcpyAsync(kb, stage, stage_bytes, hipMemcpyDeviceToDevice, nullptr), "write recall k")) {
+            return false;
+        }
+        if (!hip_check(hipDeviceSynchronize(), "recall k sync")) {
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!hip_check(hipMemcpyAsync(stage + static_cast<size_t>(i) * row_bytes,
+                    src_v + static_cast<size_t>(src_slots[i]) * row_bytes, row_bytes, hipMemcpyDeviceToDevice, nullptr), "stage recall v")) {
+                return false;
+            }
+        }
+        if (!hip_check(hipMemcpyAsync(vb, stage, stage_bytes, hipMemcpyDeviceToDevice, nullptr), "write recall v")) {
+            return false;
+        }
+        if (!hip_check(hipDeviceSynchronize(), "recall v sync")) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -537,10 +632,14 @@ llama_narmer_field::llama_narmer_field(
 }
 
 llama_narmer_field::~llama_narmer_field() = default;
-void llama_narmer_field::reset() { active_wells = 0; n_merges = 0; }
+void llama_narmer_field::reset() { active_wells = 0; recalled_n = 0; recalled_pos0 = -1; n_merges = 0; }
 void llama_narmer_field::set_anchor_cap(uint32_t, uint32_t) {}
+void llama_narmer_field::set_recalled(uint32_t n, int32_t pos_start) { recalled_n = n; recalled_pos0 = n > 0 ? pos_start : -1; }
+void llama_narmer_field::clear_recalled() { recalled_n = 0; recalled_pos0 = -1; }
+int32_t llama_narmer_field::gist_pos_limit(int32_t window_min_pos) const { return window_min_pos - static_cast<int32_t>(cfg.recalled_cap) - 1; }
 void llama_narmer_field::release_device_buffers() {}
 bool llama_narmer_field::ensure_device_buffers(const std::vector<ggml_tensor *> &, const std::vector<ggml_tensor *> &) { return false; }
 bool llama_narmer_field::compact(const std::vector<ggml_tensor *> &, const std::vector<ggml_tensor *> &, uint32_t, uint32_t, uint32_t, const float *, uint64_t, int32_t) { return false; }
+bool llama_narmer_field::copy_slots_to_band(const std::vector<ggml_tensor *> &, const std::vector<ggml_tensor *> &, const std::vector<uint32_t> &, uint32_t, uint32_t) { return false; }
 
 #endif

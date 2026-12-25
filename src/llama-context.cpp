@@ -5450,6 +5450,39 @@ uint32_t llama_memory_narmer_anchor_cap(llama_memory_t mem) {
     return mem ? mem->narmer_anchor_cap() : 0;
 }
 
+uint32_t llama_memory_narmer_recalled_cap(llama_memory_t mem) {
+    return mem ? mem->narmer_recalled_cap() : 0;
+}
+
+void llama_memory_narmer_clear_recalled(llama_memory_t mem) {
+    if (mem) {
+        mem->narmer_clear_recalled();
+    }
+}
+
+int32_t llama_memory_narmer_prepare_recalled(llama_memory_t mem, uint32_t n_new_tokens, uint32_t n_recalled, uint32_t n_total_pos) {
+    return mem ? mem->narmer_prepare_recalled(n_new_tokens, n_recalled, n_total_pos) : -1;
+}
+
+bool llama_memory_narmer_commit_recalled(llama_memory_t mem, uint32_t n_recalled, int32_t pos_start) {
+    return mem ? mem->narmer_commit_recalled(n_recalled, pos_start) : false;
+}
+
+void llama_memory_narmer_clear_swa_positions(llama_memory_t mem, int32_t pos_start, int32_t pos_end) {
+    if (mem) {
+        mem->narmer_clear_swa_positions(pos_start, pos_end);
+    }
+}
+
+bool llama_memory_narmer_info(llama_memory_t mem, uint32_t * layers, uint32_t * kv_heads,
+                              uint32_t * head_dim, uint32_t * rotary_dim, uint32_t * rope_layout,
+                              float * freq_base, float * freq_scale, uint32_t * gist_cap,
+                              uint32_t * recalled_cap, uint32_t * bridge_cap,
+                              uint32_t * window_cap, uint32_t * anchor_cap) {
+    return mem ? mem->narmer_info(layers, kv_heads, head_dim, rotary_dim, rope_layout, freq_base, freq_scale,
+                                  gist_cap, recalled_cap, bridge_cap, window_cap, anchor_cap) : false;
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.
@@ -5571,6 +5604,19 @@ int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
     const int ret = ctx->decode(batch);
+    if (ret != 0 && ret != 1) {
+        LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
+    }
+
+    return ret;
+}
+
+int32_t llama_narmer_decode_recalled(
+        llama_context * ctx,
+          llama_batch   batch) {
+    llama_batch_compat compat(ctx, batch);
+    compat.batch_ext->allow_nonconsecutive_positions = true;
+    const int ret = ctx->decode(*compat.batch_ext);
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }

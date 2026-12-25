@@ -1,61 +1,59 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 struct llama_narmer_orbital_config {
     bool     enabled       = false;
-    uint32_t recalled_cap  = 1024;  // max tokens to inject into [recalled]
-    uint32_t max_records   = 6;     // max recalled chunks per turn
-    uint32_t max_chars     = 640;   // target chunk size in chars
-    uint32_t overlap_chars = 64;    // line/char overlap between adjacent chunks
-    float    mmr_lambda    = 0.85f;
-    float    bm25_k1       = 1.2f;
-    float    bm25_b        = 0.65f;
+    uint32_t recalled_cap  = 1024;
+    uint32_t max_records   = 12;
+    bool     store_all     = true;
 
     static llama_narmer_orbital_config from_env(bool narmer_enabled);
 };
 
-struct llama_narmer_chunk {
-    uint64_t    id        = 0;
-    uint64_t    pos_start = 0; // approximate token offset in original prompt
-    std::string breadcrumb;
-    std::string text;
-    uint32_t    est_toks  = 0;
-    uint32_t    term_len  = 0;
-    std::vector<std::string> unique_terms;
-};
-
+// Tier-2 orbital memory wrapper around narmer-ffi (nm_session_* C ABI).
+// The session is used only for structure-aware record storage and recall.
+// K/V rehydration into the llama.cpp fixed frame is driven by the server.
 class llama_narmer_orbital {
 public:
     explicit llama_narmer_orbital(const llama_narmer_orbital_config & cfg);
+    ~llama_narmer_orbital();
+
+    llama_narmer_orbital(const llama_narmer_orbital &) = delete;
+    llama_narmer_orbital & operator=(const llama_narmer_orbital &) = delete;
 
     const llama_narmer_orbital_config & config() const { return cfg; }
 
-    void clear();
+    bool init(
+            uint32_t layers,
+            uint32_t kv_heads,
+            uint32_t head_dim,
+            uint32_t rotary_dim,
+            uint32_t rope_layout,
+            float    freq_base,
+            float    freq_scale,
+            uint32_t anchor_cap,
+            uint32_t gist_cap,
+            uint32_t recalled_cap,
+            uint32_t bridge_cap,
+            uint32_t window_cap);
 
-    // Index a block of text (e.g. prompt body outside [anchor] and [tail]).
-    // Returns number of chunks added.
-    size_t ingest_text(const std::string & text, uint64_t base_token_pos, uint64_t total_tokens_in_text);
+    bool ready() const;
+    void reset();
+    void set_true_len(uint64_t true_len);
 
-    // Select top-K relevant chunks for query_text within cfg.recalled_cap tokens,
-    // sorted chronologically and formatted as a compact recall block.
-    std::string recall_block(const std::string & query_text, uint32_t max_tokens = 0) const;
+    // role: NmRecordRole numeric value (0=user, 1=assistant, 2=tool, 3=document, 4=system, 5=tool_schema)
+    bool commit_turn(const std::string & text, int role, uint64_t true_pos);
+    size_t commit_system_overflow(const std::string & text, uint64_t pos);
+    std::string tool_directory(size_t max_chars) const;
 
-    size_t num_chunks() const { return chunks.size(); }
+    // Runs nm_session_begin_turn and collects selected records as a recall block.
+    std::string query_recall(const std::string & query, uint32_t max_tokens);
 
 private:
-    struct posting {
-        uint32_t doc_id;
-        uint16_t tf;
-    };
-
-    void index_chunk(const std::string & text, const std::string & breadcrumb, uint64_t pos_start);
-
+    struct Impl;
+    std::unique_ptr<Impl> impl;
     llama_narmer_orbital_config cfg;
-    std::vector<llama_narmer_chunk> chunks;
-    std::unordered_map<std::string, std::vector<posting>> inv_index;
-    uint64_t total_term_len = 0;
 };

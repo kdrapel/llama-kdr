@@ -362,6 +362,17 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // narmer Tier-2 orbital memory and recalled band state (per-slot)
+    std::unique_ptr<llama_narmer_orbital> narmer_orbital;
+    bool         narmer_orbital_tried    = false;
+    uint64_t     narmer_system_hash      = 0;
+    uint32_t     narmer_anchor_at_index  = 0;
+    std::string  narmer_tool_dir;
+    std::vector<uint64_t> narmer_msg_hashes;
+    bool         narmer_task_prepared    = false;
+    bool         narmer_recall_pending   = false;
+    llama_tokens narmer_recall_tokens;
+
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
     int     id_task_donor  = -1;
@@ -497,6 +508,10 @@ struct server_slot {
 
         preempt_tokens.clear();
         preempt_checkpoints.clear();
+
+        narmer_task_prepared  = false;
+        narmer_recall_pending = false;
+        narmer_recall_tokens.clear();
 
         task_prev = std::move(task);
         task.reset();
@@ -2200,6 +2215,370 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    static uint64_t narmer_hash_tokens(const llama_tokens & toks, size_t a, size_t b, int role) {
+        uint64_t h = 1469598103934665603ull;
+        h ^= static_cast<uint64_t>(role);
+        h *= 1099511628211ull;
+        b = std::min(b, toks.size());
+        for (size_t i = a; i < b; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    llama_narmer_orbital * narmer_get_orbital(server_slot & slot, llama_memory_t mem) {
+        if (slot.narmer_orbital) {
+            return slot.narmer_orbital.get();
+        }
+        if (slot.narmer_orbital_tried) {
+            return nullptr;
+        }
+        slot.narmer_orbital_tried = true;
+        const auto cfg = llama_narmer_orbital_config::from_env(true);
+        if (!cfg.enabled) {
+            return nullptr;
+        }
+        uint32_t layers = 0, kv_heads = 0, head_dim = 0, rotary_dim = 0, rope_layout = 0;
+        uint32_t gist_cap = 0, recalled_cap = 0, bridge_cap = 0, window_cap = 0, anchor_cap = 0;
+        float freq_base = 0.0f, freq_scale = 1.0f;
+        if (!llama_memory_narmer_info(mem, &layers, &kv_heads, &head_dim, &rotary_dim, &rope_layout,
+                &freq_base, &freq_scale, &gist_cap, &recalled_cap, &bridge_cap, &window_cap, &anchor_cap)) {
+            return nullptr;
+        }
+        auto orb = std::make_unique<llama_narmer_orbital>(cfg);
+        if (!orb->init(layers, kv_heads, head_dim, rotary_dim, rope_layout, freq_base, freq_scale,
+                anchor_cap, gist_cap, recalled_cap, bridge_cap, window_cap)) {
+            return nullptr;
+        }
+        slot.narmer_orbital = std::move(orb);
+        return slot.narmer_orbital.get();
+    }
+
+    // Anchor system prompt + first user goal, commit new messages to narmer-ffi Tier-2 orbital memory,
+    // and queue recalled tokens for the dedicated [recalled] KV band.
+    // Called after slot.mem.seq_rm() so any prefix divergence reset has already updated narmer state.
+    void narmer_prepare_task(server_slot & slot, const server_task & task, llama_context * ctx) {
+        if (task.tokens.n_media() != 0 || task.type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+        llama_memory_t mem = llama_get_memory(ctx);
+        uint32_t frame_cap = llama_memory_narmer_frame_cap(mem);
+        if (frame_cap == 0) {
+            return;
+        }
+
+        const auto & spans = task.params.message_spans;
+        const bool structured = !spans.spans.empty();
+        llama_tokens all_toks = task.tokens.get_text_tokens();
+        const size_t n_all = all_toks.size();
+
+        size_t first_user_start = 0;
+        size_t first_user_end   = 0;
+        size_t last_user_start  = 0;
+        size_t last_user_end    = 0;
+        if (structured) {
+            for (const auto & span : spans.spans) {
+                if (span.role == COMMON_CHAT_ROLE_USER) {
+                    const size_t s = span.pos;
+                    const size_t e = std::min<size_t>(span.pos + span.len, n_all);
+                    if (first_user_end == 0) {
+                        first_user_start = s;
+                        first_user_end   = e;
+                    }
+                    last_user_start = s;
+                    last_user_end   = e;
+                }
+            }
+            if (first_user_end > 0) {
+                llama_memory_set_narmer_anchor(mem, static_cast<uint32_t>(first_user_end));
+                frame_cap = llama_memory_narmer_frame_cap(mem);
+            }
+        }
+        const uint32_t anchor_cap = llama_memory_narmer_anchor_cap(mem);
+        llama_narmer_orbital * orb = narmer_get_orbital(slot, mem);
+        if (!orb || !orb->ready()) {
+            return;
+        }
+        const uint32_t recall_cap = orb->config().recalled_cap;
+
+        slot.narmer_recall_pending = false;
+        slot.narmer_recall_tokens.clear();
+
+        auto detok_range = [&](size_t a, size_t b) -> std::string {
+            if (a >= b || a >= n_all) {
+                return "";
+            }
+            b = std::min(b, n_all);
+            llama_tokens sub(all_toks.begin() + a, all_toks.begin() + b);
+            return common_detokenize(ctx, sub, false);
+        };
+
+        auto queue_recalled = [&](const std::string & recalled, const char * kind) {
+            if (recalled.empty()) {
+                SLT_INF(slot, "narmer tier-2: no recalled records (%s)\n", kind);
+                return;
+            }
+            llama_tokens rec = common_tokenize(ctx, recalled, /*add_special=*/false, /*parse_special=*/false);
+            if (rec.size() > recall_cap) {
+                rec.resize(recall_cap);
+            }
+            if (!rec.empty()) {
+                slot.narmer_recall_tokens = std::move(rec);
+                slot.narmer_recall_pending = true;
+                SLT_INF(slot, "narmer tier-2: queued %zu recalled tokens (%s)\n",
+                        slot.narmer_recall_tokens.size(), kind);
+            }
+        };
+
+        if (structured) {
+            const size_t sys_end = first_user_start;
+            const uint64_t sys_hash = narmer_hash_tokens(all_toks, 0, sys_end, 1);
+            bool need_reset = false;
+            const char * reset_reason = "none";
+            size_t mismatch_idx = 0;
+            if (sys_hash != slot.narmer_system_hash) {
+                need_reset = true;
+                reset_reason = "sys_hash";
+            } else if (anchor_cap != slot.narmer_anchor_at_index) {
+                need_reset = true;
+                reset_reason = "anchor_cap";
+            }
+            if (!need_reset) {
+                size_t idx = 0;
+                for (size_t si = 0; si < spans.spans.size(); ++si) {
+                    const auto & span = spans.spans[si];
+                    if (span.role == COMMON_CHAT_ROLE_SYSTEM) {
+                        continue;
+                    }
+                    // Skip the trailing assistant generation-prompt stub; it becomes a real message on the next turn.
+                    if (si + 1 == spans.spans.size() && span.role == COMMON_CHAT_ROLE_ASSISTANT) {
+                        continue;
+                    }
+                    int role = -1;
+                    if (span.role == COMMON_CHAT_ROLE_USER)      role = 0;
+                    else if (span.role == COMMON_CHAT_ROLE_ASSISTANT) role = 1;
+                    else if (span.role == COMMON_CHAT_ROLE_TOOL)  role = 2;
+                    if (role < 0) {
+                        continue;
+                    }
+                    if (idx < slot.narmer_msg_hashes.size()) {
+                        const uint64_t h = narmer_hash_tokens(all_toks, span.pos, span.pos + span.len, role + 1);
+                        if (slot.narmer_msg_hashes[idx] != h) {
+                            need_reset = true;
+                            reset_reason = "msg_mismatch";
+                            mismatch_idx = idx;
+                            break;
+                        }
+                    }
+                    ++idx;
+                }
+                if (!need_reset && idx < slot.narmer_msg_hashes.size()) {
+                    need_reset = true;
+                    reset_reason = "shrunk";
+                    mismatch_idx = idx;
+                }
+            }
+            if (need_reset) {
+                SLT_INF(slot, "narmer tier-2: orbital session reset (reason=%s idx=%zu anchor=%u sys_end=%zu prev_msgs=%zu)\n",
+                        reset_reason, mismatch_idx, anchor_cap, sys_end, slot.narmer_msg_hashes.size());
+                orb->reset();
+                slot.narmer_msg_hashes.clear();
+                slot.narmer_tool_dir.clear();
+                slot.narmer_system_hash     = sys_hash;
+                slot.narmer_anchor_at_index = anchor_cap;
+                if (sys_end > anchor_cap) {
+                    const std::string overflow = detok_range(anchor_cap, sys_end);
+                    const size_t stored = orb->commit_system_overflow(overflow, anchor_cap);
+                    slot.narmer_tool_dir = orb->tool_directory(1536);
+                    SLT_INF(slot, "narmer tier-2: system overflow committed (%zu records), tool_directory=%zu bytes\n",
+                            stored, slot.narmer_tool_dir.size());
+                }
+            }
+            size_t idx = 0;
+            for (size_t si = 0; si < spans.spans.size(); ++si) {
+                const auto & span = spans.spans[si];
+                if (span.role == COMMON_CHAT_ROLE_SYSTEM) {
+                    continue;
+                }
+                if (si + 1 == spans.spans.size() && span.role == COMMON_CHAT_ROLE_ASSISTANT) {
+                    continue;
+                }
+                int role = -1;
+                if (span.role == COMMON_CHAT_ROLE_USER)      role = 0;
+                else if (span.role == COMMON_CHAT_ROLE_ASSISTANT) role = 1;
+                else if (span.role == COMMON_CHAT_ROLE_TOOL)  role = 2;
+                if (role < 0) {
+                    continue;
+                }
+                if (idx >= slot.narmer_msg_hashes.size()) {
+                    const uint64_t h = narmer_hash_tokens(all_toks, span.pos, span.pos + span.len, role + 1);
+                    const std::string text = detok_range(span.pos, span.pos + span.len);
+                    orb->commit_turn(text, role, static_cast<uint64_t>(span.pos));
+                    slot.narmer_msg_hashes.push_back(h);
+                }
+                ++idx;
+            }
+            orb->set_true_len(static_cast<uint64_t>(n_all));
+            if (n_all <= frame_cap || recall_cap == 0) {
+                return;
+            }
+            uint32_t window_cap = 2048u;
+            {
+                uint32_t il = 0, ikv = 0, ihd = 0, irot = 0, ilay = 0;
+                uint32_t igist = 0, irec = 0, ibr = 0, iwin = 0, ianc = 0;
+                float ifb = 0.0f, ifs = 1.0f;
+                if (llama_memory_narmer_info(mem, &il, &ikv, &ihd, &irot, &ilay,
+                        &ifb, &ifs, &igist, &irec, &ibr, &iwin, &ianc) && iwin > 0) {
+                    window_cap = iwin;
+                }
+            }
+
+            // Find the most recent evicted user message (distinct from first_user) so mid-session
+            // goal switches stay pinned even when a short follow-up question sits in the active window.
+            size_t last_evicted_user_start = 0;
+            size_t last_evicted_user_end   = 0;
+            for (const auto & span : spans.spans) {
+                if (span.role == COMMON_CHAT_ROLE_USER) {
+                    const size_t s = span.pos;
+                    const size_t e = std::min<size_t>(span.pos + span.len, n_all);
+                    if (s != first_user_start && e > s && e + window_cap < n_all) {
+                        last_evicted_user_start = s;
+                        last_evicted_user_end   = e;
+                    }
+                }
+            }
+
+            const std::string first_goal = detok_range(first_user_start, first_user_end);
+            const bool has_evicted_last  = (last_evicted_user_end > last_evicted_user_start);
+            const std::string last_evicted_text = has_evicted_last ? detok_range(last_evicted_user_start, last_evicted_user_end) : std::string();
+            const bool has_distinct_last = (last_user_end > last_user_start && last_user_start != first_user_start);
+            const std::string last_user_text = has_distinct_last ? detok_range(last_user_start, last_user_end) : std::string();
+            const std::string & active_goal_text = has_evicted_last ? last_evicted_text
+                    : (has_distinct_last ? last_user_text : first_goal);
+
+            std::string query;
+            bool latest_is_tool = false;
+            for (auto it = spans.spans.rbegin(); it != spans.spans.rend(); ++it) {
+                if (it->role == COMMON_CHAT_ROLE_USER || it->role == COMMON_CHAT_ROLE_TOOL) {
+                    query = detok_range(it->pos, it->pos + it->len);
+                    latest_is_tool = (it->role == COMMON_CHAT_ROLE_TOOL);
+                    break;
+                }
+            }
+            if (latest_is_tool && !active_goal_text.empty()) {
+                const std::string goal_hint = active_goal_text.size() > 512u
+                        ? active_goal_text.substr(0, 512u) : active_goal_text;
+                query = goal_hint + "\n" + query;
+            }
+            const std::string recalled = query.empty() ? std::string() : orb->query_recall(query, recall_cap);
+
+            // Reserve room for BM25 records when available; place pinned user goals LAST
+            // (closest to [window] in RoPE position) so active task instructions have highest recency.
+            const size_t bm25_min   = recalled.empty() ? 0u : std::min<size_t>(recall_cap / 4u, 256u);
+            const size_t pin_budget = recall_cap > bm25_min ? (recall_cap - bm25_min) : 0u;
+            llama_tokens tool_pin_toks;
+            llama_tokens goal_pin_toks;
+            const llama_tokens ellipsis_toks = common_tokenize(ctx, "\n...\n", /*add_special=*/false, /*parse_special=*/false);
+
+            auto append_block = [&](llama_tokens & dst, const std::string & label, const std::string & body, size_t max_toks) {
+                if (body.empty() || max_toks == 0) {
+                    return;
+                }
+                const std::string header = label + "\n";
+                const std::string footer = "\n---\n";
+                llama_tokens htoks = common_tokenize(ctx, header, /*add_special=*/false, /*parse_special=*/false);
+                llama_tokens btoks = common_tokenize(ctx, body,   /*add_special=*/false, /*parse_special=*/false);
+                llama_tokens ftoks = common_tokenize(ctx, footer, /*add_special=*/false, /*parse_special=*/false);
+                const size_t overhead = htoks.size() + ftoks.size();
+                if (overhead + btoks.size() <= max_toks) {
+                    dst.insert(dst.end(), htoks.begin(), htoks.end());
+                    dst.insert(dst.end(), btoks.begin(), btoks.end());
+                    dst.insert(dst.end(), ftoks.begin(), ftoks.end());
+                } else if (max_toks > overhead + ellipsis_toks.size() + 8u) {
+                    const size_t body_cap = max_toks - overhead - ellipsis_toks.size();
+                    const size_t head_n   = (body_cap * 65u) / 100u;
+                    const size_t tail_n   = body_cap - head_n;
+                    dst.insert(dst.end(), htoks.begin(), htoks.end());
+                    dst.insert(dst.end(), btoks.begin(), btoks.begin() + head_n);
+                    dst.insert(dst.end(), ellipsis_toks.begin(), ellipsis_toks.end());
+                    dst.insert(dst.end(), btoks.end() - tail_n, btoks.end());
+                    dst.insert(dst.end(), ftoks.begin(), ftoks.end());
+                } else {
+                    llama_tokens full = std::move(htoks);
+                    full.insert(full.end(), btoks.begin(), btoks.end());
+                    full.insert(full.end(), ftoks.begin(), ftoks.end());
+                    if (full.size() > max_toks) {
+                        full.resize(max_toks);
+                    }
+                    dst.insert(dst.end(), full.begin(), full.end());
+                }
+            };
+
+            const bool pin_tool  = (sys_end > anchor_cap && !slot.narmer_tool_dir.empty());
+            const bool pin_first = (first_user_end > anchor_cap && !first_goal.empty());
+            const bool pin_last  = (has_evicted_last && !last_evicted_text.empty());
+
+            if (pin_tool) {
+                append_block(tool_pin_toks, "[Tool directory]", slot.narmer_tool_dir, std::min(pin_budget, std::max<size_t>(64u, recall_cap / 4u)));
+            }
+            const size_t goal_rem = pin_budget > tool_pin_toks.size() ? (pin_budget - tool_pin_toks.size()) : 0u;
+            if (pin_first && pin_last) {
+                append_block(goal_pin_toks, "[Initial user request]", first_goal, goal_rem / 2u);
+                const size_t last_rem = goal_rem > goal_pin_toks.size() ? (goal_rem - goal_pin_toks.size()) : 0u;
+                append_block(goal_pin_toks, "[Latest user request]", last_evicted_text, last_rem);
+            } else if (pin_first) {
+                append_block(goal_pin_toks, "[Initial user request]", first_goal, goal_rem);
+            } else if (pin_last) {
+                append_block(goal_pin_toks, "[Latest user request]", last_evicted_text, goal_rem);
+            }
+
+            const size_t pinned_total = tool_pin_toks.size() + goal_pin_toks.size();
+            if (pinned_total > 0) {
+                llama_tokens combined;
+                combined.reserve(recall_cap);
+                combined.insert(combined.end(), tool_pin_toks.begin(), tool_pin_toks.end());
+                if (!recalled.empty() && pinned_total < recall_cap) {
+                    llama_tokens rec = common_tokenize(ctx, recalled, /*add_special=*/false, /*parse_special=*/false);
+                    const size_t room = recall_cap - pinned_total;
+                    if (rec.size() > room) {
+                        rec.resize(room);
+                    }
+                    combined.insert(combined.end(), rec.begin(), rec.end());
+                }
+                combined.insert(combined.end(), goal_pin_toks.begin(), goal_pin_toks.end());
+                slot.narmer_recall_tokens = std::move(combined);
+                slot.narmer_recall_pending = true;
+                SLT_INF(slot, "narmer tier-2: queued %zu recalled tokens (chat+pinned tool=%d first=%d last=%d goal_toks=%zu)\n",
+                        slot.narmer_recall_tokens.size(), (int) pin_tool, (int) pin_first, (int) pin_last, goal_pin_toks.size());
+            } else {
+                queue_recalled(recalled, "chat");
+            }
+        } else {
+            if (n_all <= frame_cap || recall_cap == 0) {
+                return;
+            }
+            orb->reset();
+            slot.narmer_msg_hashes.clear();
+            slot.narmer_tool_dir.clear();
+            slot.narmer_system_hash     = 0;
+            slot.narmer_anchor_at_index = 0;
+            const size_t anchor_end = std::min<size_t>(anchor_cap, n_all);
+            const size_t tail_start = n_all > 192u ? n_all - 192u : anchor_end;
+            if (tail_start > anchor_end + 64u) {
+                const std::string body_text = detok_range(anchor_end, tail_start);
+                orb->commit_turn(body_text, 3, anchor_end);
+            }
+            orb->set_true_len(static_cast<uint64_t>(n_all));
+            const std::string query = detok_range(n_all > 64u ? n_all - 64u : 0, n_all);
+            if (query.empty()) {
+                return;
+            }
+            const std::string recalled = orb->query_recall(query, recall_cap);
+            queue_recalled(recalled, "raw");
+        }
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -2279,64 +2658,8 @@ private:
             return false;
         }
 
-        // narmer Tier-2: auto-size anchor to system prompt, index body outside [anchor] and [tail],
-        // and inject verbatim BM25/MMR-recalled passages only once prompt exceeds Tier-1 frame_cap.
-        if (task.tokens.n_media() == 0 && task.type == SERVER_TASK_TYPE_COMPLETION) {
-            llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
-            uint32_t frame_cap = llama_memory_narmer_frame_cap(mem_tgt);
-            if (frame_cap > 0) {
-                if (slot.prompt.n_system > 0) {
-                    llama_memory_set_narmer_anchor(mem_tgt, static_cast<uint32_t>(slot.prompt.n_system));
-                    frame_cap = llama_memory_narmer_frame_cap(mem_tgt);
-                }
-                const auto orb_cfg = llama_narmer_orbital_config::from_env(true);
-                const size_t anchor_cap = llama_memory_narmer_anchor_cap(mem_tgt);
-
-                // Avoid mutating structured chat/tool-call transcripts mid-message (breaks tool-output
-                // boundaries and prompt-cache prefix matching in agent harnesses like Pi).
-                const bool is_structured_chat = !task.params.message_spans.spans.empty();
-                const char * env_t2 = std::getenv("LLAMA_NARMER_TIER2");
-                const bool force_t2 = env_t2 && std::strcmp(env_t2, "force") == 0;
-
-                if (orb_cfg.enabled && (!is_structured_chat || force_t2) && task.tokens.size() > frame_cap) {
-                    llama_tokens all_toks = task.tokens.get_text_tokens();
-                    const size_t n_all = all_toks.size();
-                    const size_t anchor_end = std::min(anchor_cap, n_all);
-                    // always anchor tail/query near the end so tool-result turns don't fall back to an older user message
-                    const size_t tail_start  = n_all > 192u ? n_all - 192u : anchor_end;
-                    const size_t query_start = n_all > 64u  ? n_all - 64u  : tail_start;
-                    if (tail_start > anchor_end + 64u && n_all > tail_start) {
-                        llama_tokens body_toks(all_toks.begin() + anchor_end, all_toks.begin() + tail_start);
-                        llama_tokens query_toks(all_toks.begin() + query_start, all_toks.end());
-
-                        const std::string body_text  = common_detokenize(ctx_tgt, body_toks, /*special=*/false);
-                        const std::string query_text = common_detokenize(ctx_tgt, query_toks, /*special=*/false);
-
-                        llama_narmer_orbital orbital(orb_cfg);
-                        const size_t n_chunks = orbital.ingest_text(body_text, anchor_end, body_toks.size());
-                        const std::string recalled = orbital.recall_block(query_text);
-                        if (!recalled.empty()) {
-                            llama_tokens rec_toks = common_tokenize(ctx_tgt, recalled, /*add_special=*/false, /*parse_special=*/false);
-                            const size_t hard_cap = std::max<size_t>(orb_cfg.recalled_cap, 1024u);
-                            if (rec_toks.size() > hard_cap) {
-                                rec_toks.resize(hard_cap);
-                            }
-                            if (!rec_toks.empty()) {
-                                llama_tokens new_toks;
-                                new_toks.reserve(n_all + rec_toks.size());
-                                new_toks.insert(new_toks.end(), all_toks.begin(), all_toks.begin() + query_start);
-                                new_toks.insert(new_toks.end(), rec_toks.begin(), rec_toks.end());
-                                new_toks.insert(new_toks.end(), all_toks.begin() + query_start, all_toks.end());
-                                task.tokens.clear();
-                                task.tokens.insert(new_toks);
-                                SLT_INF(slot, "narmer tier-2: indexed %zu chunks from %zu body tokens, injected %zu recalled tokens (head=%.80s)\n",
-                                        n_chunks, body_toks.size(), rec_toks.size(), recalled.c_str());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // narmer Tier-2 preparation runs in update_slots() after seq_rm() settles any prefix divergence.
+        slot.narmer_task_prepared = false;
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
@@ -4839,6 +5162,79 @@ private:
                         has_mtmd = true;
                     }
 
+                    // Prepare narmer Tier-2 after seq_rm() so any prefix divergence reset has already updated anchor_cap.
+                    if (!slot.narmer_task_prepared && slot.task && ctx_tgt != nullptr) {
+                        slot.narmer_task_prepared = true;
+                        narmer_prepare_task(slot, *slot.task, ctx_tgt);
+                    }
+
+                    // narmer Tier-2: rehydrate queued recalled tokens into the dedicated [recalled] KV band
+                    // right before the final prefill batch so recalled RoPE positions stay adjacent to [window].
+                    uint32_t narmer_wait_stop = 0;
+                    if (slot.narmer_recall_pending && !slot.narmer_recall_tokens.empty() && ctx_tgt != nullptr) {
+                        llama_memory_t mem_rec = llama_get_memory(ctx_tgt);
+                        uint32_t r_layers = 0, r_kv = 0, r_hd = 0, r_rot = 0, r_layout = 0;
+                        uint32_t r_gist = 0, r_recalled = 0, r_bridge = 0, r_window = 0, r_anchor = 0;
+                        float r_fb = 0.0f, r_fs = 1.0f;
+                        const bool have_info = llama_memory_narmer_info(mem_rec, &r_layers, &r_kv, &r_hd, &r_rot,
+                                &r_layout, &r_fb, &r_fs, &r_gist, &r_recalled, &r_bridge, &r_window, &r_anchor);
+                        const uint32_t wait_tokens = r_anchor + r_gist + r_recalled + 64u;
+                        const int32_t n_rem = slot.task ? (slot.task->n_tokens() - slot.prompt.n_tokens()) : 0;
+                        SLT_DBG(slot, "narmer tier-2: pending recall check info=%d prompt=%zu total=%zu rec=%u wait=%u rem=%d\n",
+                                (int) have_info, slot.prompt.tokens.size(), slot.task ? slot.task->tokens.size() : (size_t)0,
+                                r_recalled, wait_tokens, n_rem);
+                        if (have_info && r_recalled > 0 && slot.prompt.n_tokens() >= (int32_t) wait_tokens &&
+                                n_rem > 0 && n_rem <= n_batch) {
+                            slot.narmer_recall_pending = false;
+                            const uint32_t n_rec = static_cast<uint32_t>(std::min<size_t>(slot.narmer_recall_tokens.size(), r_recalled));
+                            const uint32_t n_new = static_cast<uint32_t>(n_rem);
+                            const int32_t pos_start = llama_memory_narmer_prepare_recalled(mem_rec, n_new, n_rec,
+                                    static_cast<uint32_t>(slot.task->n_tokens()));
+                            if (pos_start >= 0) {
+                                llama_sampler * saved_smpl = slot.smpl ? common_sampler_get(slot.smpl.get()) : nullptr;
+                                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                                const uint32_t chunk_cap = 128u;
+                                llama_batch rec_batch = llama_batch_init(static_cast<int32_t>(std::min(n_rec, chunk_cap)), 0, 1);
+                                int32_t ret_rec = 0;
+                                for (uint32_t off = 0; off < n_rec; off += chunk_cap) {
+                                    const uint32_t chunk = std::min(chunk_cap, n_rec - off);
+                                    for (uint32_t i = 0; i < chunk; ++i) {
+                                        rec_batch.token[i] = slot.narmer_recall_tokens[off + i];
+                                        rec_batch.pos[i] = pos_start + static_cast<llama_pos>(off + i);
+                                        rec_batch.n_seq_id[i] = 1;
+                                        rec_batch.seq_id[i][0] = slot.id;
+                                        rec_batch.logits[i] = (off + i + 1 == n_rec) ? 1 : 0;
+                                    }
+                                    rec_batch.n_tokens = static_cast<int32_t>(chunk);
+                                    ret_rec = llama_narmer_decode_recalled(ctx_tgt, rec_batch);
+                                    if (ret_rec != 0) {
+                                        break;
+                                    }
+                                    llama_memory_narmer_clear_swa_positions(mem_rec, pos_start + off, pos_start + off + chunk);
+                                }
+                                llama_batch_free(rec_batch);
+                                if (saved_smpl) {
+                                    llama_set_sampler(ctx_tgt, slot.id, saved_smpl);
+                                }
+                                if (ret_rec == 0 && llama_memory_narmer_commit_recalled(mem_rec, n_rec, pos_start)) {
+                                    SLT_INF(slot, "narmer tier-2: rehydrated %u recalled tokens into band at pos %d\n", n_rec, pos_start);
+                                } else {
+                                    llama_memory_narmer_clear_recalled(mem_rec);
+                                    SLT_WRN(slot, "narmer tier-2: recalled rehydration failed (decode=%d)\n", ret_rec);
+                                }
+                            } else {
+                                SLT_INF(slot, "narmer tier-2: no free recalled position (n_rec=%u n_new=%u prompt=%zu total=%zu)\n", n_rec, n_new, slot.prompt.tokens.size(), slot.task ? slot.task->tokens.size() : (size_t)0);
+                            }
+                            slot.narmer_recall_tokens.clear();
+                        } else if (have_info && r_recalled > 0 && slot.prompt.n_tokens() < (int32_t) wait_tokens &&
+                                slot.task && slot.task->n_tokens() > (int32_t) wait_tokens) {
+                            narmer_wait_stop = wait_tokens;
+                        } else if (have_info && r_recalled == 0) {
+                            slot.narmer_recall_pending = false;
+                            slot.narmer_recall_tokens.clear();
+                        }
+                    }
+
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
@@ -4846,6 +5242,9 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                        if (narmer_wait_stop > 0 && batch.size() > 0 && slot.prompt.n_tokens() == (int32_t) narmer_wait_stop) {
+                            break;
+                        }
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {

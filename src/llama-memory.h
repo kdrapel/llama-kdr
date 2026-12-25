@@ -135,6 +135,12 @@ struct llama_memory_i {
     virtual void     set_narmer_anchor(uint32_t /* anchor_cap */) {}
     virtual uint32_t narmer_frame_cap()  const { return 0; }
     virtual uint32_t narmer_anchor_cap() const { return 0; }
+    virtual uint32_t narmer_recalled_cap() const { return 0; }
+    virtual void     narmer_clear_recalled() {}
+    virtual int32_t  narmer_prepare_recalled(uint32_t /* n_new */, uint32_t /* n_recalled */, uint32_t /* n_total_pos */) { return -1; }
+    virtual bool     narmer_commit_recalled(uint32_t /* n_recalled */, int32_t /* pos_start */) { return false; }
+    virtual void     narmer_clear_swa_positions(int32_t /* pos_start */, int32_t /* pos_end */) {}
+    virtual bool     narmer_info(uint32_t * /* layers */, uint32_t * /* kv_heads */, uint32_t * /* head_dim */, uint32_t * /* rotary_dim */, uint32_t * /* rope_layout */, float * /* freq_base */, float * /* freq_scale */, uint32_t * /* gist_cap */, uint32_t * /* recalled_cap */, uint32_t * /* bridge_cap */, uint32_t * /* window_cap */, uint32_t * /* anchor_cap */) const { return false; }
 
     //
     // ops

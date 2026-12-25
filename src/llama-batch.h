@@ -127,6 +127,7 @@ struct llama_batch_ext {
     const size_t n_embd_state;     // state embd row width, 0 if the context takes no state
     const llama_seq_id n_seq_max;  // max number of sequences
     llama_memory_i * mem;          // memory for position inference
+    bool allow_nonconsecutive_positions = false; // for recalled KV rehydration into existing gaps
     const llama_token n_vocab;     // max token ID that we accept
     const size_t n_pos_per_embd;
 

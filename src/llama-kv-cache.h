@@ -277,7 +277,11 @@ public:
 
     void set_narmer(std::unique_ptr<llama_narmer_field> field);
     llama_narmer_field * get_narmer() const;
-    bool narmer_compact_if_needed(uint32_t needed_tokens);
+    bool narmer_compact_if_needed(uint32_t needed_tokens, bool reserve_recall = false);
+    void narmer_clear_recalled() override;
+    int32_t narmer_prepare_recalled(uint32_t n_new_tokens, uint32_t n_recalled, uint32_t n_total_pos) override;
+    bool narmer_commit_recalled(uint32_t n_recalled, int32_t pos_start) override;
+    void narmer_remove_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
 private:
     const llama_model & model;
@@ -360,6 +364,10 @@ private:
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
     std::unique_ptr<llama_narmer_field> narmer;
+    bool     narmer_layout_ready   = false;
+    bool     narmer_rehydrating    = false;
+    int32_t  narmer_rehydrate_pos0 = -1;
+    uint32_t narmer_rehydrate_n    = 0;
 
     size_t total_size() const;
 
