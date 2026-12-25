@@ -1,4 +1,44 @@
 #include "models.h"
+#include "llama-engram-graft.h"
+#include "llama-kv-cache-iswa.h"
+
+namespace {
+
+class llm_graph_input_engram_graft : public llm_graph_input_i {
+public:
+    llm_graph_input_engram_graft(const llama_engram_graft & graft, const llama_kv_cache_iswa_context * mctx) :
+        graft(graft), mctx(mctx) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!ubatch || !engram_embd || !engram_mask || !engram_embd->buffer || !engram_mask->buffer) {
+            return;
+        }
+        const uint32_t nt = ubatch->n_tokens;
+        const size_t n_embd = static_cast<size_t>(graft.d_engram());
+        std::vector<float> buf_embd(static_cast<size_t>(nt) * n_embd, 0.0f);
+        std::vector<float> buf_mask(nt, 0.0f);
+
+        const llama_kv_cache_context * swa_ctx = mctx ? mctx->get_swa() : nullptr;
+        graft.eval_ubatch(*ubatch, swa_ctx, buf_embd.data(), buf_mask.data());
+
+        ggml_backend_tensor_set(engram_embd, buf_embd.data(), 0, buf_embd.size() * sizeof(float));
+        ggml_backend_tensor_set(engram_mask, buf_mask.data(), 0, buf_mask.size() * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = dynamic_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+        return params.ubatch.token != nullptr &&
+               engram_embd != nullptr &&
+               engram_embd->ne[1] == (int64_t) params.ubatch.n_tokens;
+    }
+
+    const llama_engram_graft & graft;
+    const llama_kv_cache_iswa_context * mctx = nullptr;
+    ggml_tensor * engram_embd = nullptr;
+    ggml_tensor * engram_mask = nullptr;
+};
+
+} // namespace
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -74,11 +114,46 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     auto * inp_attn = build_attn_inp_kv_iswa();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    ggml_tensor * engram_embd = nullptr;
+    ggml_tensor * engram_mask = nullptr;
+    if (model.engram_graft && model.engram_graft->is_active() && ubatch.token) {
+        auto * mctx_iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+        auto inp_eg = std::make_unique<llm_graph_input_engram_graft>(*model.engram_graft, mctx_iswa);
+        engram_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.engram_graft->d_engram(), n_tokens);
+        engram_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+        ggml_set_name(engram_embd, "engram_graft_embd");
+        ggml_set_name(engram_mask, "engram_graft_mask");
+        ggml_set_input(engram_embd);
+        ggml_set_input(engram_mask);
+        inp_eg->engram_embd = engram_embd;
+        inp_eg->engram_mask = engram_mask;
+        res->add_input(std::move(inp_eg));
+    }
+
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
+
+        if (engram_embd && engram_mask && il == model.engram_graft->insertion_layer()) {
+            const auto & eg = *model.engram_graft;
+            const float eps = eg.eps();
+            ggml_tensor * e_n = ggml_mul(ctx0, ggml_rms_norm(ctx0, engram_embd, eps), eg.norm_e);
+            ggml_tensor * v_t = ggml_mul_mat(ctx0, eg.w_val, e_n);
+            ggml_tensor * k_t = ggml_mul_mat(ctx0, eg.w_key, e_n);
+            ggml_tensor * h_n = ggml_mul(ctx0, ggml_rms_norm(ctx0, inpL, eps), eg.norm_h);
+            ggml_tensor * k_n = ggml_mul(ctx0, ggml_rms_norm(ctx0, k_t,  eps), eg.norm_k);
+            ggml_tensor * z_t = ggml_scale_bias(ctx0,
+                    ggml_sum_rows(ctx0, ggml_mul(ctx0, h_n, k_n)),
+                    1.0f / sqrtf(static_cast<float>(n_embd)),
+                    eg.gate_bias());
+            ggml_tensor * g_t = ggml_relu(ctx0, ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, z_t), 1.0f, -eg.tau()));
+            g_t = ggml_mul(ctx0, g_t, engram_mask);
+            g_t = ggml_scale(ctx0, g_t, eg.alpha() * eg.gamma());
+            inpL = ggml_add(ctx0, inpL, ggml_mul(ctx0, v_t, g_t));
+            cb(inpL, "engram_graft_out", il);
+        }
 
         ggml_tensor * inpSA = inpL;
 

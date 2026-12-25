@@ -3980,6 +3980,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--engram-graft"}, "FNAME",
+        "path to Layer-1 sparse Engram graft adapter (.safetensors) for Muse-Glimmer",
+        [](common_params & params, const std::string & value) {
+            params.engram_graft_path = value;
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_GRAFT"));
+    add_opt(common_arg(
+        {"--engram-tables"}, "DIR",
+        "directory (or safetensors shard) containing DeepSeek-V4.1 Layer-1 Engram tables, engram-L1.json, and tokenizer.json",
+        [](common_params & params, const std::string & value) {
+            params.engram_tables_dir = value;
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_TABLES"));
+    add_opt(common_arg(
+        {"--engram-alpha"}, "N",
+        string_format("Engram graft injection scale (0.0 = bit-exact bypass, default: %.2f)", params.engram_alpha),
+        [](common_params & params, const std::string & value) {
+            params.engram_alpha = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_ALPHA"));
+    add_opt(common_arg(
+        {"--engram-tau"}, "N",
+        "Engram graft sparse gate threshold override (< 0 = use adapter metadata calibrated_tau)",
+        [](common_params & params, const std::string & value) {
+            params.engram_tau = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_TAU"));
+    add_opt(common_arg(
         {"--sleep-idle-seconds"}, "SECONDS",
         string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
         [](common_params & params, int value) {

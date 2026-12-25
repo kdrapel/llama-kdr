@@ -2606,7 +2606,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
 
 bool llama_kv_cache::has_cell_ext() const {
     // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || model.engram_graft != nullptr;
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
@@ -2621,6 +2621,25 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
         }
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+}
+
+void llama_kv_cache::get_tokens_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, std::vector<llama_token> & out) const {
+    out.clear();
+    if (p1 <= p0 || seq_id < 0 || static_cast<size_t>(seq_id) >= seq_to_stream.size()) {
+        return;
+    }
+    const size_t n = static_cast<size_t>(p1 - p0);
+    out.assign(n, LLAMA_TOKEN_NULL);
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(i);
+        if (p >= p0 && p < p1) {
+            out[static_cast<size_t>(p - p0)] = cells.ext_get(i).tok;
+        }
+    }
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -3765,4 +3784,8 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+void llama_kv_cache_context::get_tokens_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, std::vector<llama_token> & out) const {
+    kv->get_tokens_in_pos_range(seq_id, p0, p1, out);
 }

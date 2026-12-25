@@ -1,6 +1,7 @@
 #include "llama.h"
 
 #include "llama-impl.h"
+#include "llama-engram-graft.h"
 #include "llama-version.h"
 
 #include "llama-chat.h"
@@ -367,6 +368,16 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
+        }
+
+        if (params.engram_graft_path && params.engram_graft_path[0] &&
+                !params.no_alloc && model->arch == LLM_ARCH_MUSE_GLIMMER) {
+            auto graft = std::make_unique<llama_engram_graft>();
+            if (!graft->load(*model, params.engram_graft_path, params.engram_tables_dir,
+                    params.engram_alpha, params.engram_tau)) {
+                throw std::runtime_error("failed to load Layer-1 engram graft");
+            }
+            model->engram_graft = std::move(graft);
         }
 
         return {0, model_ptr.release()};

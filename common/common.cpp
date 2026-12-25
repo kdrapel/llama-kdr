@@ -2169,6 +2169,15 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
 
+    if (!params.engram_graft_path.empty()) {
+        mparams.engram_graft_path = params.engram_graft_path.c_str();
+    }
+    if (!params.engram_tables_dir.empty()) {
+        mparams.engram_tables_dir = params.engram_tables_dir.c_str();
+    }
+    mparams.engram_alpha = params.engram_alpha;
+    mparams.engram_tau   = params.engram_tau;
+
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
     } else {

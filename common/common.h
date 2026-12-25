@@ -569,6 +569,12 @@ struct common_params {
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
+    // optional Layer-1 sparse Engram graft (Muse-Glimmer + DeepSeek-V4.1 donor table)
+    std::string engram_graft_path;
+    std::string engram_tables_dir;
+    float       engram_alpha = 1.0f;
+    float       engram_tau   = -1.0f;
+
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
