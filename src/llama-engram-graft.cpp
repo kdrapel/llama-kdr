@@ -9,13 +9,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <list>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #if defined(_WIN32)
@@ -43,9 +47,11 @@ constexpr uint32_t ENGRAM_MAX_NGRAM     = 4;
 constexpr uint32_t ENGRAM_TOTAL_HEADS   = (ENGRAM_MAX_NGRAM - 1) * ENGRAM_NUM_HEADS; // 24
 constexpr uint32_t ENGRAM_HEAD_DIM      = 256;
 constexpr uint32_t ENGRAM_SCALE_COLS    = 8; // 256 / 32
-constexpr uint32_t ENGRAM_BRIDGE_BYTES  = 256;
-constexpr uint32_t ENGRAM_PREFIX_TOKS   = 256;
-constexpr size_t   ENGRAM_CACHE_ROWS    = 32768;
+constexpr uint32_t ENGRAM_BRIDGE_BYTES     = 256;
+constexpr uint32_t ENGRAM_PREFIX_TOKS      = 256;
+constexpr uint32_t ENGRAM_DEFAULT_CACHE_MB = 256;
+constexpr uint32_t ENGRAM_CACHE_WAYS       = 4;
+constexpr uint32_t ENGRAM_EMPTY_ROW        = UINT32_MAX;
 
 constexpr uint64_t CANONICAL_DS41_L1_MULTS[4] = {
     76632096046245ull,
@@ -400,15 +406,6 @@ fs::path locate_table_file(const fs::path & tables_dir, const json * manifest) {
     if (fs::is_regular_file(tables_dir)) {
         return tables_dir;
     }
-    if (manifest && manifest->contains("tables_in_place") && (*manifest)["tables_in_place"].is_object()) {
-        const auto & tip = (*manifest)["tables_in_place"];
-        if (tip.contains("1") && tip["1"].is_object() && tip["1"].contains("path")) {
-            fs::path p = tip["1"]["path"].get<std::string>();
-            if (fs::is_regular_file(p)) {
-                return p;
-            }
-        }
-    }
     static const char * candidates[] = {
         "engram-tables/engram-L1.safetensors",
         "engram-layers.1/engram-L1.safetensors",
@@ -435,8 +432,209 @@ fs::path locate_table_file(const fs::path & tables_dir, const json * manifest) {
             }
         }
     }
+    if (manifest && manifest->contains("tables_in_place") && (*manifest)["tables_in_place"].is_object()) {
+        const auto & tip = (*manifest)["tables_in_place"];
+        if (tip.contains("1") && tip["1"].is_object() && tip["1"].contains("path")) {
+            fs::path p = tip["1"]["path"].get<std::string>();
+            if (fs::is_regular_file(p)) {
+                return p;
+            }
+        }
+    }
     return {};
 }
+
+struct RawRow {
+    uint8_t w[ENGRAM_HEAD_DIM];
+    uint8_t s[ENGRAM_SCALE_COLS];
+};
+
+// Flat 4-way set-associative raw-264B row cache (demand-paged data, zero per-row heap allocs).
+struct RawRowCache {
+    struct TagSet {
+        uint32_t id[ENGRAM_CACHE_WAYS];
+        uint32_t tick[ENGRAM_CACHE_WAYS];
+    };
+
+    std::vector<TagSet> tags;
+    std::vector<RawRow> rows;
+    uint32_t set_mask = 0;
+    uint32_t clock    = 0;
+
+    void init(size_t budget_mb) {
+        tags.clear();
+        rows.clear();
+        set_mask = 0;
+        clock    = 0;
+        if (budget_mb == 0) {
+            return;
+        }
+        const size_t budget_bytes = budget_mb * 1024ull * 1024ull;
+        const size_t set_bytes    = ENGRAM_CACHE_WAYS * sizeof(RawRow);
+        size_t n_sets = 1;
+        while ((n_sets << 1) * set_bytes <= budget_bytes && (n_sets << 1) <= (1ull << 24)) {
+            n_sets <<= 1;
+        }
+        tags.resize(n_sets);
+        for (auto & ts : tags) {
+            for (uint32_t w = 0; w < ENGRAM_CACHE_WAYS; ++w) {
+                ts.id[w]   = ENGRAM_EMPTY_ROW;
+                ts.tick[w] = 0;
+            }
+        }
+        rows.resize(n_sets * ENGRAM_CACHE_WAYS);
+        set_mask = static_cast<uint32_t>(n_sets - 1);
+    }
+
+    size_t capacity_rows() const { return rows.size(); }
+    bool   enabled()       const { return !tags.empty(); }
+
+    uint32_t set_index(uint32_t row_id) const {
+        const uint32_t h = (row_id * 0x9E3779B1u) ^ (row_id >> 16);
+        return h & set_mask;
+    }
+
+    const RawRow * find(uint32_t row_id) {
+        if (tags.empty()) {
+            return nullptr;
+        }
+        const uint32_t sidx = set_index(row_id);
+        TagSet & ts = tags[sidx];
+        for (uint32_t w = 0; w < ENGRAM_CACHE_WAYS; ++w) {
+            if (ts.id[w] == row_id) {
+                ts.tick[w] = ++clock;
+                return &rows[static_cast<size_t>(sidx) * ENGRAM_CACHE_WAYS + w];
+            }
+        }
+        return nullptr;
+    }
+
+    const RawRow * insert(uint32_t row_id, const uint8_t * w_src, const uint8_t * s_src) {
+        if (tags.empty()) {
+            return nullptr;
+        }
+        const uint32_t sidx = set_index(row_id);
+        TagSet & ts = tags[sidx];
+        uint32_t victim = 0;
+        uint32_t best_tick = UINT32_MAX;
+        for (uint32_t w = 0; w < ENGRAM_CACHE_WAYS; ++w) {
+            if (ts.id[w] == row_id) {
+                ts.tick[w] = ++clock;
+                return &rows[static_cast<size_t>(sidx) * ENGRAM_CACHE_WAYS + w];
+            }
+            if (ts.id[w] == ENGRAM_EMPTY_ROW) {
+                victim = w;
+                break;
+            }
+            if (ts.tick[w] < best_tick) {
+                best_tick = ts.tick[w];
+                victim = w;
+            }
+        }
+        ts.id[victim]   = row_id;
+        ts.tick[victim] = ++clock;
+        RawRow & dst = rows[static_cast<size_t>(sidx) * ENGRAM_CACHE_WAYS + victim];
+        std::memcpy(dst.w, w_src, ENGRAM_HEAD_DIM);
+        std::memcpy(dst.s, s_src, ENGRAM_SCALE_COLS);
+        return &dst;
+    }
+};
+
+// Persistent worker pool for parallelizing large prefill tokenization and dequantization.
+struct EngramThreadPool {
+    std::vector<std::thread> workers;
+    std::mutex call_mtx;
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::function<void(size_t, size_t)> task_fn;
+    size_t   task_n     = 0;
+    uint64_t generation = 0;
+    size_t   active     = 0;
+    bool     stop       = false;
+
+    ~EngramThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    void ensure_started(size_t n_threads) {
+        if (!workers.empty() || n_threads <= 1) {
+            return;
+        }
+        workers.reserve(n_threads);
+        for (size_t tid = 0; tid < n_threads; ++tid) {
+            workers.emplace_back([this, tid, n_threads]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::function<void(size_t, size_t)> fn;
+                    size_t n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_work.wait(lk, [&]() { return stop || generation != seen; });
+                        if (stop) {
+                            return;
+                        }
+                        seen = generation;
+                        fn   = task_fn;
+                        n    = task_n;
+                    }
+                    const size_t begin = (n * tid) / n_threads;
+                    const size_t end   = (n * (tid + 1)) / n_threads;
+                    if (begin < end) {
+                        fn(begin, end);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (--active == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void parallel_for(size_t n, size_t n_threads, const std::function<void(size_t, size_t)> & fn) {
+        if (n == 0) {
+            return;
+        }
+        if (n_threads <= 1 || n < 16) {
+            fn(0, n);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mtx);
+        ensure_started(n_threads);
+        if (workers.empty()) {
+            fn(0, n);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            task_fn = fn;
+            task_n  = n;
+            active  = workers.size();
+            ++generation;
+        }
+        cv_work.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return active == 0; });
+        }
+    }
+};
+
+#if defined(_WIN32)
+using PrefetchVirtualMemoryFn = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+#endif
 
 } // namespace
 
@@ -473,10 +671,14 @@ struct llama_engram_graft::Impl {
     std::vector<std::string> recipient_id2b;
     std::vector<uint8_t>     recipient_valid;
 
-    // Small LRU cache for dequantized 256-float rows (32K rows ~ 32 MiB)
+    // Compact flat 4-way raw-264B row cache + worker pool for prefill
     mutable std::mutex cache_mtx;
-    mutable std::list<std::pair<uint32_t, std::array<float, ENGRAM_HEAD_DIM>>> lru_list;
-    mutable std::unordered_map<uint32_t, decltype(lru_list)::iterator> lru_map;
+    mutable RawRowCache raw_cache;
+    mutable EngramThreadPool pool;
+    size_t n_workers = 1;
+#if defined(_WIN32)
+    PrefetchVirtualMemoryFn pfn_prefetch_vm = nullptr;
+#endif
 
     Impl() {
         for (int i = 0; i < 256; ++i) {
@@ -495,6 +697,31 @@ struct llama_engram_graft::Impl {
             e8_lut[i] = (i == 255) ? 0.0f : std::ldexp(1.0f, i - 127);
         }
         donor_regexes = build_ds41_regexes();
+
+        size_t cache_mb = ENGRAM_DEFAULT_CACHE_MB;
+        if (const char * env_mb = std::getenv("LLAMA_ENGRAM_CACHE_MB"); env_mb && env_mb[0]) {
+            const long v = std::strtol(env_mb, nullptr, 10);
+            if (v >= 0 && v <= 8192) {
+                cache_mb = static_cast<size_t>(v);
+            }
+        }
+        raw_cache.init(cache_mb);
+
+        const unsigned hw = std::thread::hardware_concurrency();
+        n_workers = std::min<size_t>(8u, std::max<size_t>(1u, hw > 0 ? hw : 4u));
+        if (const char * env_th = std::getenv("LLAMA_ENGRAM_THREADS"); env_th && env_th[0]) {
+            const long v = std::strtol(env_th, nullptr, 10);
+            if (v >= 1 && v <= 32) {
+                n_workers = static_cast<size_t>(v);
+            }
+        }
+
+#if defined(_WIN32)
+        if (HMODULE hk = GetModuleHandleW(L"kernel32.dll")) {
+            pfn_prefetch_vm = reinterpret_cast<PrefetchVirtualMemoryFn>(
+                    GetProcAddress(hk, "PrefetchVirtualMemory"));
+        }
+#endif
     }
 
     ~Impl() {
@@ -589,6 +816,58 @@ struct llama_engram_graft::Impl {
         }
     }
 
+    void dequant_raw_row(const uint8_t * w_ptr, const uint8_t * s_ptr, float * dst) const {
+        for (uint32_t b = 0; b < ENGRAM_SCALE_COLS; ++b) {
+            const float sc = e8_lut[s_ptr[b]];
+            const uint8_t * wb = w_ptr + b * 32u;
+            float * db = dst + b * 32u;
+            for (uint32_t k = 0; k < 32u; ++k) {
+                db[k] = e4_lut[wb[k]] * sc;
+            }
+        }
+    }
+
+    // Issue async kernel prefetch for all missing rows at full NVMe queue depth.
+    void prefetch_rows(const std::vector<uint32_t> & row_ids) const {
+        if (row_ids.empty() || !table_map.base) {
+            return;
+        }
+#if defined(_WIN32)
+        if (!pfn_prefetch_vm) {
+            return;
+        }
+        constexpr size_t CHUNK_ROWS = 2048;
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(std::min(row_ids.size(), CHUNK_ROWS) * 2u);
+        for (size_t base_i = 0; base_i < row_ids.size(); base_i += CHUNK_ROWS) {
+            ranges.clear();
+            const size_t end_i = std::min(row_ids.size(), base_i + CHUNK_ROWS);
+            for (size_t i = base_i; i < end_i; ++i) {
+                const uint32_t rid = row_ids[i];
+                if (rid >= n_rows) continue;
+                const uint8_t * wp = table_map.base + w_off + static_cast<uint64_t>(rid) * ENGRAM_HEAD_DIM;
+                const uint8_t * sp = table_map.base + s_off + static_cast<uint64_t>(rid) * ENGRAM_SCALE_COLS;
+                ranges.push_back({ const_cast<uint8_t *>(wp), ENGRAM_HEAD_DIM });
+                ranges.push_back({ const_cast<uint8_t *>(sp), ENGRAM_SCALE_COLS });
+            }
+            if (!ranges.empty()) {
+                pfn_prefetch_vm(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+            }
+        }
+#else
+        const size_t pg = 4096u;
+        for (uint32_t rid : row_ids) {
+            if (rid >= n_rows) continue;
+            const uintptr_t wp = reinterpret_cast<uintptr_t>(table_map.base + w_off + static_cast<uint64_t>(rid) * ENGRAM_HEAD_DIM);
+            const uintptr_t sp = reinterpret_cast<uintptr_t>(table_map.base + s_off + static_cast<uint64_t>(rid) * ENGRAM_SCALE_COLS);
+            const uintptr_t wa = wp & ~(pg - 1u);
+            const uintptr_t sa = sp & ~(pg - 1u);
+            madvise(reinterpret_cast<void *>(wa), (wp - wa) + ENGRAM_HEAD_DIM, MADV_WILLNEED);
+            madvise(reinterpret_cast<void *>(sa), (sp - sa) + ENGRAM_SCALE_COLS, MADV_WILLNEED);
+        }
+#endif
+    }
+
     void read_row_256(uint32_t row_id, float * dst) const {
         if (row_id >= n_rows || !table_map.base) {
             std::memset(dst, 0, ENGRAM_HEAD_DIM * sizeof(float));
@@ -596,40 +875,17 @@ struct llama_engram_graft::Impl {
         }
         {
             std::lock_guard<std::mutex> lock(cache_mtx);
-            auto it = lru_map.find(row_id);
-            if (it != lru_map.end()) {
-                lru_list.splice(lru_list.begin(), lru_list, it->second);
-                std::memcpy(dst, it->second->second.data(), ENGRAM_HEAD_DIM * sizeof(float));
+            if (const RawRow * hit = raw_cache.find(row_id)) {
+                dequant_raw_row(hit->w, hit->s, dst);
                 return;
             }
         }
-
         const uint8_t * w_ptr = table_map.base + w_off + static_cast<uint64_t>(row_id) * ENGRAM_HEAD_DIM;
         const uint8_t * s_ptr = table_map.base + s_off + static_cast<uint64_t>(row_id) * ENGRAM_SCALE_COLS;
-
-        std::array<float, ENGRAM_HEAD_DIM> vec;
-        for (uint32_t b = 0; b < ENGRAM_SCALE_COLS; ++b) {
-            const float sc = e8_lut[s_ptr[b]];
-            const uint8_t * wb = w_ptr + b * 32u;
-            float * db = vec.data() + b * 32u;
-            for (uint32_t k = 0; k < 32u; ++k) {
-                db[k] = e4_lut[wb[k]] * sc;
-            }
-        }
-        std::memcpy(dst, vec.data(), ENGRAM_HEAD_DIM * sizeof(float));
-
+        dequant_raw_row(w_ptr, s_ptr, dst);
         {
             std::lock_guard<std::mutex> lock(cache_mtx);
-            auto it = lru_map.find(row_id);
-            if (it == lru_map.end()) {
-                lru_list.emplace_front(row_id, vec);
-                lru_map[row_id] = lru_list.begin();
-                if (lru_list.size() > ENGRAM_CACHE_ROWS) {
-                    const uint32_t evict_id = lru_list.back().first;
-                    lru_map.erase(evict_id);
-                    lru_list.pop_back();
-                }
-            }
+            raw_cache.insert(row_id, w_ptr, s_ptr);
         }
     }
 };
@@ -987,11 +1243,12 @@ bool llama_engram_graft::load(
 
     ready = true;
     LLAMA_LOG_INFO("engram-graft: ready (layer=%d, d_engram=%lld, d_model=%lld, alpha=%.3f, tau=%.3f, gamma=%.4f, gate_bias=%.4f, "
-            "adapter=%.2f MiB on %s, recipient_bytes=%zu, donor_vocab=%zu, donor_merges=%zu, table_rows=%llu via mmap '%s')\n",
+            "adapter=%.2f MiB on %s, recipient_bytes=%zu, donor_vocab=%zu, donor_merges=%zu, cache_rows=%zu, table_rows=%llu via mmap '%s')\n",
             ins_layer, (long long) dim_engram, (long long) dim_model,
             alpha_val, tau_val, gamma_val, gate_bias_val,
             (double) total_bytes / (1024.0 * 1024.0), ggml_backend_buft_name(buft),
             n_mapped, impl->donor_vocab.size(), impl->donor_merges.size(),
+            impl->raw_cache.capacity_rows(),
             (unsigned long long) impl->n_rows, table_path.filename().string().c_str());
     return true;
 }
@@ -1039,6 +1296,21 @@ bool llama_engram_graft::hash_utf8_window(const std::string & utf8_win, uint32_t
 }
 
 void llama_engram_graft::gather_6144(const uint32_t rows[24], float * dst) const {
+    std::vector<uint32_t> misses;
+    misses.reserve(ENGRAM_TOTAL_HEADS);
+    {
+        std::lock_guard<std::mutex> lock(impl->cache_mtx);
+        for (uint32_t h = 0; h < ENGRAM_TOTAL_HEADS; ++h) {
+            if (rows[h] < impl->n_rows && !impl->raw_cache.find(rows[h])) {
+                misses.push_back(rows[h]);
+            }
+        }
+    }
+    if (!misses.empty()) {
+        std::sort(misses.begin(), misses.end());
+        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+        impl->prefetch_rows(misses);
+    }
     for (uint32_t h = 0; h < ENGRAM_TOTAL_HEADS; ++h) {
         impl->read_row_256(rows[h], dst + static_cast<size_t>(h) * ENGRAM_HEAD_DIM);
     }
@@ -1067,11 +1339,21 @@ void llama_engram_graft::eval_ubatch(
         seq_indices[sid].push_back(i);
     }
 
+    struct WorkItem {
+        uint32_t out_i = 0;
+        std::string utf8_win;
+        uint32_t hids[ENGRAM_TOTAL_HEADS]{};
+        bool hashed = false;
+    };
+
+    std::vector<WorkItem> items;
+    items.reserve(n_tokens);
+
     CausalUtf8Bridge bridge;
     std::string utf8_win;
-    uint32_t hids[ENGRAM_TOTAL_HEADS];
     std::vector<llama_token> prefix_toks;
 
+    // Stage 1: reconstruct causal UTF-8 windows for every token in ubatch.
     for (const auto & [sid, idxs] : seq_indices) {
         if (idxs.empty()) {
             continue;
@@ -1098,10 +1380,10 @@ void llama_engram_graft::eval_ubatch(
                 return;
             }
             if (bridge.step(impl->recipient_id2b[tid], utf8_win) && emit) {
-                if (hash_utf8_window(utf8_win, hids)) {
-                    gather_6144(hids, dst_embd + static_cast<size_t>(out_i) * static_cast<size_t>(dim_engram));
-                    dst_mask[out_i] = 1.0f;
-                }
+                WorkItem item;
+                item.out_i    = out_i;
+                item.utf8_win = utf8_win;
+                items.push_back(std::move(item));
             }
         };
 
@@ -1133,6 +1415,91 @@ void llama_engram_graft::eval_ubatch(
                     }
                 }
             }
+        }
+    }
+
+    if (items.empty()) {
+        return;
+    }
+
+    // Stage 2: donor BPE tokenization + 24-head hashing (parallel on prefill batches).
+    impl->pool.parallel_for(items.size(), impl->n_workers, [&](size_t begin, size_t end) {
+        for (size_t k = begin; k < end; ++k) {
+            items[k].hashed = hash_utf8_window(items[k].utf8_win, items[k].hids);
+        }
+    });
+
+    // Stage 3: collect unique cache-miss row IDs across the entire ubatch and async prefetch.
+    std::vector<uint32_t> misses;
+    misses.reserve(items.size() * ENGRAM_TOTAL_HEADS);
+    {
+        std::lock_guard<std::mutex> lock(impl->cache_mtx);
+        for (const auto & item : items) {
+            if (!item.hashed) continue;
+            for (uint32_t h = 0; h < ENGRAM_TOTAL_HEADS; ++h) {
+                const uint32_t rid = item.hids[h];
+                if (rid < impl->n_rows && !impl->raw_cache.find(rid)) {
+                    misses.push_back(rid);
+                }
+            }
+        }
+    }
+
+    if (!misses.empty()) {
+        std::sort(misses.begin(), misses.end());
+        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+        impl->prefetch_rows(misses);
+
+        // Populate raw-264B cache from prefetched mmap pages.
+        if (impl->raw_cache.enabled() && impl->table_map.base) {
+            std::lock_guard<std::mutex> lock(impl->cache_mtx);
+            for (uint32_t rid : misses) {
+                const uint8_t * wp = impl->table_map.base + impl->w_off + static_cast<uint64_t>(rid) * ENGRAM_HEAD_DIM;
+                const uint8_t * sp = impl->table_map.base + impl->s_off + static_cast<uint64_t>(rid) * ENGRAM_SCALE_COLS;
+                impl->raw_cache.insert(rid, wp, sp);
+            }
+        }
+    }
+
+    // Stage 4: dequantize all 24 heads per valid token into dst_embd.
+    if (impl->raw_cache.enabled()) {
+        std::lock_guard<std::mutex> lock(impl->cache_mtx);
+        for (const auto & item : items) {
+            if (!item.hashed) continue;
+            float * dst_tok = dst_embd + static_cast<size_t>(item.out_i) * static_cast<size_t>(dim_engram);
+            for (uint32_t h = 0; h < ENGRAM_TOTAL_HEADS; ++h) {
+                const uint32_t rid = item.hids[h];
+                float * dst_head = dst_tok + static_cast<size_t>(h) * ENGRAM_HEAD_DIM;
+                if (rid >= impl->n_rows || !impl->table_map.base) {
+                    std::memset(dst_head, 0, ENGRAM_HEAD_DIM * sizeof(float));
+                    continue;
+                }
+                if (const RawRow * hit = impl->raw_cache.find(rid)) {
+                    impl->dequant_raw_row(hit->w, hit->s, dst_head);
+                } else {
+                    const uint8_t * wp = impl->table_map.base + impl->w_off + static_cast<uint64_t>(rid) * ENGRAM_HEAD_DIM;
+                    const uint8_t * sp = impl->table_map.base + impl->s_off + static_cast<uint64_t>(rid) * ENGRAM_SCALE_COLS;
+                    impl->dequant_raw_row(wp, sp, dst_head);
+                }
+            }
+            dst_mask[item.out_i] = 1.0f;
+        }
+    } else {
+        for (const auto & item : items) {
+            if (!item.hashed) continue;
+            float * dst_tok = dst_embd + static_cast<size_t>(item.out_i) * static_cast<size_t>(dim_engram);
+            for (uint32_t h = 0; h < ENGRAM_TOTAL_HEADS; ++h) {
+                const uint32_t rid = item.hids[h];
+                float * dst_head = dst_tok + static_cast<size_t>(h) * ENGRAM_HEAD_DIM;
+                if (rid >= impl->n_rows || !impl->table_map.base) {
+                    std::memset(dst_head, 0, ENGRAM_HEAD_DIM * sizeof(float));
+                    continue;
+                }
+                const uint8_t * wp = impl->table_map.base + impl->w_off + static_cast<uint64_t>(rid) * ENGRAM_HEAD_DIM;
+                const uint8_t * sp = impl->table_map.base + impl->s_off + static_cast<uint64_t>(rid) * ENGRAM_SCALE_COLS;
+                impl->dequant_raw_row(wp, sp, dst_head);
+            }
+            dst_mask[item.out_i] = 1.0f;
         }
     }
 }
