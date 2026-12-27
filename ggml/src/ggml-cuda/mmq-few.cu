@@ -989,7 +989,7 @@ static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type
     return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
            type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
            type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
-           type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+           type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
 // the reduction over the warps
@@ -1295,6 +1295,50 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
         for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
             sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
         }
+    }
+}
+
+// IQ4_XS has 8 sub-blocks of 32 values with 6-bit scales packed into scales_l and scales_h.
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_xs(const char * x, const int4 * y, float (&sum)[8]) {
+    const block_iq4_xs * bx = (const block_iq4_xs *) x;
+    const float d        = __half2float(bx->d);
+    const int   scales_h = bx->scales_h;
+    const int   scales_l = get_int_b4(bx->scales_l, 0);
+    const int   i0       = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+
+    float sum_d[8] = {0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int ls = (((scales_l >> (4*s)) & 0x0F) | (((scales_h >> (2*s)) & 0x03) << 4)) - 32;
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        if constexpr (MMQ_FEW_WMMA_NE == 2) {
+            const int2 v0 = get_int_from_table_16(get_int_b4(bx->qs + 16*s, i0 + 0), kvalues_iq4nl);
+            const int2 v1 = get_int_from_table_16(get_int_b4(bx->qs + 16*s, i0 + 1), kvalues_iq4nl);
+            int b_lo[2] = {v0.x, v1.x};
+            int b_hi[2] = {v0.y, v1.y};
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
+        } else {
+            int b[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int2 v = get_int_from_table_16(get_int_b4(bx->qs + 16*s, i), kvalues_iq4nl);
+                b[i + 0] = v.x;
+                b[i + 4] = v.y;
+            }
+            mmq_few_wmma(C, yf.qs[0], b + 0);
+            mmq_few_wmma(C, yf.qs[1], b + 4);
+        }
+#pragma unroll
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v] * ls);
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
     }
 }
 
@@ -2050,6 +2094,8 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
         mmq_few_wmma_vec_dot_iq3_s<half>(x, y, sum, grid);
     } else if constexpr (type == GGML_TYPE_IQ4_NL) {
         mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        mmq_few_wmma_vec_dot_iq4_xs<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
@@ -2303,6 +2349,7 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
             case GGML_TYPE_Q5_K:    return make_int2(3, 16);
             case GGML_TYPE_Q6_K:    return make_int2(5, 16);
             case GGML_TYPE_IQ4_NL:  return make_int2(6, 16);
+            case GGML_TYPE_IQ4_XS:  return make_int2(4, 16);
             default:                return make_int2(0,  0);
         }
     }
@@ -2444,6 +2491,9 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
             break;
         case GGML_TYPE_IQ4_NL:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q_ptr, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_XS>(src0, src1, dst, src1_q_ptr, stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA");
