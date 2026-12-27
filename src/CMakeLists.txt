@@ -38,6 +38,7 @@ set(LLAMA_CORE_SOURCES
     llama-model-saver.cpp
     llama-model.cpp
     llama-narmer.cpp
+    llama-residual-kv.cpp
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp
@@ -94,6 +95,29 @@ if (GGML_HIP AND EXISTS "${NARMER_HIP_SRC}")
     add_dependencies(llama narmer_hip_obj)
     target_sources(llama PRIVATE "${NARMER_HIP_OBJ}")
     target_compile_definitions(llama PRIVATE LLAMA_USE_NARMER)
+    target_link_libraries(llama PRIVATE hip::host)
+endif()
+
+set(RESIDUAL_KV_HIP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/llama-residual-kv-hip.hip")
+if (GGML_HIP AND EXISTS "${RESIDUAL_KV_HIP_SRC}")
+    find_package(hip REQUIRED)
+    set(RESIDUAL_KV_HIP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/llama-residual-kv-hip.obj")
+    if (CMAKE_HIP_ARCHITECTURES)
+        list(GET CMAKE_HIP_ARCHITECTURES 0 RESIDUAL_KV_HIP_ARCH)
+    else()
+        set(RESIDUAL_KV_HIP_ARCH "gfx1200")
+    endif()
+    add_custom_command(
+        OUTPUT "${RESIDUAL_KV_HIP_OBJ}"
+        COMMAND hipcc --offload-arch=${RESIDUAL_KV_HIP_ARCH} -O3 -DNDEBUG -D_DLL -D_MT -Xclang --dependent-lib=msvcrt -c "${RESIDUAL_KV_HIP_SRC}" -o "${RESIDUAL_KV_HIP_OBJ}"
+        DEPENDS "${RESIDUAL_KV_HIP_SRC}"
+        COMMENT "Compiling ResidualKV HIP kernels for ${RESIDUAL_KV_HIP_ARCH}"
+        VERBATIM
+    )
+    add_custom_target(residual_kv_hip_obj DEPENDS "${RESIDUAL_KV_HIP_OBJ}")
+    add_dependencies(llama residual_kv_hip_obj)
+    target_sources(llama PRIVATE "${RESIDUAL_KV_HIP_OBJ}")
+    target_compile_definitions(llama PRIVATE LLAMA_USE_RESIDUAL_KV)
     target_link_libraries(llama PRIVATE hip::host)
 endif()
 

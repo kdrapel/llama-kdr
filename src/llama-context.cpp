@@ -2150,7 +2150,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (!cparams.cb_eval && memory && memory->residual_kv_is_compact()) {
+            auto rkv_eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+                if (!t || t->op != GGML_OP_SET_ROWS || !t->src[2]) {
+                    return !ask;
+                }
+                if (std::strncmp(t->src[2]->name, "cache_v_l", 9) != 0) {
+                    return !ask;
+                }
+                auto * mem = static_cast<llama_memory_i *>(user_data);
+                const int32_t il = std::atoi(t->src[2]->name + 9);
+                if (!mem->residual_kv_has_layer(il)) {
+                    return !ask;
+                }
+                if (ask) {
+                    return true;
+                }
+                return mem->residual_kv_on_layer_written(il);
+            };
+            ggml_backend_sched_set_eval_callback(sched.get(), rkv_eval_cb, memory.get());
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
 
         //const auto t_start_us = ggml_time_us();
 

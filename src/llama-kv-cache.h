@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 #include "llama-narmer.h"
+#include "llama-residual-kv.h"
 
 #include <unordered_map>
 #include <vector>
@@ -117,7 +118,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // share one backing K/V buffer across all layers (used by compact ResidualKV)
+                       bool   share_kv_layers = false);
 
     ~llama_kv_cache() = default;
 
@@ -277,6 +280,12 @@ public:
 
     void set_narmer(std::unique_ptr<llama_narmer_field> field);
     llama_narmer_field * get_narmer() const;
+    void set_residual_kv(std::unique_ptr<llama_residual_kv_store> store);
+    llama_residual_kv_store * get_residual_kv() const;
+    bool residual_kv_is_compact() const override;
+    bool residual_kv_has_layer(int32_t il) const override;
+    bool residual_kv_on_layer_written(int32_t il) override;
+    bool residual_kv_roundtrip(uint32_t cell_start, uint32_t n_cells);
     bool narmer_compact_if_needed(uint32_t needed_tokens, bool reserve_recall = false);
     void narmer_clear_recalled() override;
     int32_t narmer_prepare_recalled(uint32_t n_new_tokens, uint32_t n_recalled, uint32_t n_total_pos) override;
@@ -364,6 +373,9 @@ private:
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
     std::unique_ptr<llama_narmer_field> narmer;
+    std::unique_ptr<llama_residual_kv_store> residual_kv;
+    uint32_t residual_kv_end       = 0;
+    bool     residual_kv_shared    = false;
     bool     narmer_layout_ready   = false;
     bool     narmer_rehydrating    = false;
     int32_t  narmer_rehydrate_pos0 = -1;

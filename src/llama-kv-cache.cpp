@@ -80,13 +80,15 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   share_kv_layers) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
-    v_cells(*v_cells_impl) {
+    v_cells(*v_cells_impl),
+    residual_kv_shared(share_kv_layers) {
 
     // shared cells view the source cache's K/V tensors, so the cell count
     // follows the source allocation: a fitted target can be smaller than the
@@ -230,8 +232,20 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const bool reuse_base =
+            residual_kv_shared && !layers.empty() &&
+            (!has_k || (layers[0].k && layers[0].k->ne[0] == (int64_t) n_embd_k_gqa && layers[0].k->ne[1] == (int64_t) kv_size && layers[0].k->ne[2] == (int64_t) n_stream)) &&
+            (!has_v || (layers[0].v && layers[0].v->ne[0] == (int64_t) n_embd_v_gqa && layers[0].v->ne[1] == (int64_t) kv_size && layers[0].v->ne[2] == (int64_t) n_stream));
+
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        if (reuse_base) {
+            k = has_k ? ggml_view_3d(ctx, layers[0].k, n_embd_k_gqa, kv_size, n_stream, layers[0].k->nb[1], layers[0].k->nb[2], 0) : nullptr;
+            v = has_v ? ggml_view_3d(ctx, layers[0].v, n_embd_v_gqa, kv_size, n_stream, layers[0].v->nb[1], layers[0].v->nb[2], 0) : nullptr;
+        } else {
+            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+            v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -435,6 +449,11 @@ void llama_kv_cache::clear(bool data) {
         narmer_rehydrate_n    = 0;
     }
 
+    if (residual_kv) {
+        residual_kv->clear();
+        residual_kv_end = 0;
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -448,6 +467,60 @@ void llama_kv_cache::set_narmer(std::unique_ptr<llama_narmer_field> field) {
 
 llama_narmer_field * llama_kv_cache::get_narmer() const {
     return narmer.get();
+}
+
+void llama_kv_cache::set_residual_kv(std::unique_ptr<llama_residual_kv_store> store) {
+    residual_kv = std::move(store);
+    residual_kv_end = 0;
+}
+
+llama_residual_kv_store * llama_kv_cache::get_residual_kv() const {
+    return residual_kv.get();
+}
+
+bool llama_kv_cache::residual_kv_is_compact() const {
+    return residual_kv && residual_kv->is_compact();
+}
+
+bool llama_kv_cache::residual_kv_has_layer(int32_t il) const {
+    return residual_kv && residual_kv->is_compact() && map_layer_ids.find(il) != map_layer_ids.end();
+}
+
+bool llama_kv_cache::residual_kv_on_layer_written(int32_t il) {
+    if (!residual_kv || !residual_kv->is_compact() || layers.empty()) {
+        return false;
+    }
+    auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    const uint32_t ikv = static_cast<uint32_t>(it->second);
+    return residual_kv->on_layer_kv_written(
+            ikv,
+            static_cast<uint16_t *>(layers[0].k->data),
+            static_cast<uint16_t *>(layers[0].v->data));
+}
+
+bool llama_kv_cache::residual_kv_roundtrip(uint32_t cell_start, uint32_t n_cells) {
+    if (!residual_kv || !residual_kv->is_ready() || n_stream != 1 || n_cells == 0) {
+        return true;
+    }
+    std::vector<uint16_t *> k_ptrs;
+    std::vector<uint16_t *> v_ptrs;
+    k_ptrs.reserve(layers.size());
+    v_ptrs.reserve(layers.size());
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.v || !layer.k->data || !layer.v->data) {
+            return false;
+        }
+        k_ptrs.push_back(static_cast<uint16_t *>(layer.k->data));
+        v_ptrs.push_back(static_cast<uint16_t *>(layer.v->data));
+    }
+    if (!residual_kv->roundtrip_layers_kv_inplace(k_ptrs, v_ptrs, cell_start, n_cells)) {
+        LLAMA_LOG_WARN("residual-kv: roundtrip failed at [%u, %u)\n", cell_start, cell_start + n_cells);
+        return false;
+    }
+    return true;
 }
 
 bool llama_kv_cache::narmer_compact_if_needed(uint32_t needed_tokens, bool reserve_recall) {
@@ -904,6 +977,22 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    if (residual_kv && residual_kv->is_ready() && residual_kv_end > 0 && n_stream == 1) {
+        const auto & cells = v_cells[0];
+        bool hits_rkv = false;
+        for (uint32_t slot = 0; slot < residual_kv_end && slot < cells.size(); ++slot) {
+            if (!cells.is_empty(slot) && cells.pos_in(slot, p0, p1) &&
+                    (seq_id == -1 || cells.seq_has(slot, seq_id))) {
+                hits_rkv = true;
+                break;
+            }
+        }
+        if (hits_rkv) {
+            residual_kv->clear();
+            residual_kv_end = 0;
+        }
+    }
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -1242,6 +1331,24 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             total_tok += ub.n_tokens;
         }
         narmer_compact_if_needed(total_tok);
+    }
+
+    if (residual_kv && residual_kv->is_ready() && n_stream == 1) {
+        const uint32_t used_end = v_cells[0].used_max_p1();
+        const uint32_t win_cap  = residual_kv->get_window_cap();
+        if (used_end > residual_kv_end + win_cap) {
+            const uint32_t target_end = used_end - win_cap;
+            if (residual_kv->is_compact()) {
+                if (residual_kv->compress_from_window(target_end)) {
+                    residual_kv_end = target_end;
+                }
+            } else {
+                const uint32_t n_comp = target_end - residual_kv_end;
+                if (residual_kv_roundtrip(residual_kv_end, n_comp)) {
+                    residual_kv_end = target_end;
+                }
+            }
+        }
     }
 
     llama_kv_cache::slot_info_vec_t res;
@@ -3659,6 +3766,17 @@ bool llama_kv_cache_context::apply() {
         kv->update(lctx, do_shift, sc_info);
 
         return true;
+    }
+
+    if (auto * rkv = kv->get_residual_kv(); rkv && rkv->is_compact()) {
+        const auto & sinfo = sinfos[i_cur];
+        uint32_t c_start = 0;
+        uint32_t c_n     = 0;
+        if (!sinfo.idxs.empty() && !sinfo.idxs[0].empty()) {
+            c_start = sinfo.idxs[0].front();
+            c_n     = static_cast<uint32_t>(sinfo.idxs[0].size());
+        }
+        rkv->set_pending_write(c_start, c_n);
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);

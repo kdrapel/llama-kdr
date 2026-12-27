@@ -142,6 +142,10 @@ struct llama_memory_i {
     virtual void     narmer_clear_swa_positions(int32_t /* pos_start */, int32_t /* pos_end */) {}
     virtual bool     narmer_info(uint32_t * /* layers */, uint32_t * /* kv_heads */, uint32_t * /* head_dim */, uint32_t * /* rotary_dim */, uint32_t * /* rope_layout */, float * /* freq_base */, float * /* freq_scale */, uint32_t * /* gist_cap */, uint32_t * /* recalled_cap */, uint32_t * /* bridge_cap */, uint32_t * /* window_cap */, uint32_t * /* anchor_cap */) const { return false; }
 
+    virtual bool     residual_kv_is_compact() const { return false; }
+    virtual bool     residual_kv_has_layer(int32_t /* il */) const { return false; }
+    virtual bool     residual_kv_on_layer_written(int32_t /* il */) { return false; }
+
     //
     // ops
     //

@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-model.h"
 #include "llama-narmer.h"
+#include "llama-residual-kv.h"
 
 #include <algorithm>
 #include <cassert>
@@ -106,6 +107,24 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 __func__, kv_size, size_base, ggml_type_name(type_k), ggml_type_name(type_v));
     }
 
+    llama_residual_kv_config rkv_cfg = llama_residual_kv_config::from_env();
+    const bool use_residual_kv =
+        !use_narmer &&
+        rkv_cfg.enabled &&
+        n_base_layers > 0 &&
+        !no_alloc &&
+        !unified &&
+        n_seq_max == 1 &&
+        !v_trans &&
+        !hparams.is_mla();
+
+    if (use_residual_kv) {
+        type_k_base = GGML_TYPE_F16;
+        type_v_base = GGML_TYPE_F16;
+        LLAMA_LOG_INFO("%s: ResidualKV enabled for non-SWA KV cache (compact=%d, bits=%u, stride=%u, alpha=%.2f), SWA stays %s/%s\n",
+                __func__, (int) rkv_cfg.compact, rkv_cfg.bits, rkv_cfg.stride, rkv_cfg.alpha, ggml_type_name(type_k), ggml_type_name(type_v));
+    }
+
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(kv_size, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
@@ -133,7 +152,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k_base, type_v_base,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share,
+            "", false, use_residual_kv && rkv_cfg.compact);
 
     if (use_narmer && kv_base->get_layer_ids().size() > 0) {
         const uint32_t n_gl = (uint32_t) kv_base->get_layer_ids().size();
@@ -148,6 +168,17 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         if (field->is_ready()) {
             field->set_swa_window(hparams.n_swa);
             kv_base->set_narmer(std::move(field));
+        }
+    }
+
+    if (use_residual_kv && kv_base->get_layer_ids().size() > 0) {
+        const uint32_t n_gl = (uint32_t) kv_base->get_layer_ids().size();
+        const uint32_t il0  = kv_base->get_layer_ids()[0];
+        const uint32_t n_kv = hparams.n_head_kv(il0);
+        const uint32_t hd   = hparams.n_embd_head_k(il0);
+        auto store = std::make_unique<llama_residual_kv_store>(rkv_cfg, n_gl, n_kv, hd, size_base);
+        if (store->is_ready()) {
+            kv_base->set_residual_kv(std::move(store));
         }
     }
 
@@ -363,6 +394,18 @@ int32_t llama_kv_cache_iswa::narmer_prepare_recalled(uint32_t n_new, uint32_t n_
 
 bool llama_kv_cache_iswa::narmer_commit_recalled(uint32_t n_recalled, int32_t pos_start) {
     return kv_base->narmer_commit_recalled(n_recalled, pos_start);
+}
+
+bool llama_kv_cache_iswa::residual_kv_is_compact() const {
+    return kv_base->residual_kv_is_compact();
+}
+
+bool llama_kv_cache_iswa::residual_kv_has_layer(int32_t il) const {
+    return kv_base->residual_kv_has_layer(il);
+}
+
+bool llama_kv_cache_iswa::residual_kv_on_layer_written(int32_t il) {
+    return kv_base->residual_kv_on_layer_written(il);
 }
 
 void llama_kv_cache_iswa::narmer_clear_swa_positions(int32_t pos_start, int32_t pos_end) {
