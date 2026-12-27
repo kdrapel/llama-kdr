@@ -353,6 +353,19 @@ struct common_sampler * common_sampler_init(
 
         bool use_adaptive_p = false; // see below
 
+        // Pure greedy fast path: skip top-k/top-p/min-p/typical-p/temp when they cannot change argmax.
+        const bool pure_greedy = params.n_probs == 0 && !params.samplers.empty() &&
+            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1)) &&
+            params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+            params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
+            std::none_of(params.samplers.begin(), params.samplers.end(), [](common_sampler_type t) {
+                return t == COMMON_SAMPLER_TYPE_ADAPTIVE_P || t == COMMON_SAMPLER_TYPE_INFILL;
+            });
+
+        if (pure_greedy) {
+            samplers.push_back(llama_sampler_init_greedy());
+        } else {
         for (const auto & cnstr : params.samplers) {
             switch (cnstr) {
                 case COMMON_SAMPLER_TYPE_DRY:
@@ -413,6 +426,7 @@ struct common_sampler * common_sampler_init(
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
         }
+        }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
         samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
@@ -427,7 +441,7 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
+    if (grmr && params.backend_sampling && !llama_sampler_grammar_is_awaiting_trigger(grmr)) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -611,6 +625,16 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_can_use_backend_sampling(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->params.backend_sampling || gsmpl->rbudget) {
+        return false;
+    }
+    if (gsmpl->grmr && !llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
+        return false;
+    }
+    return true;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -624,8 +648,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
-
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
@@ -634,8 +656,18 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+            GGML_ASSERT((!gsmpl->grmr || llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) &&
+                        "using active grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+
+            if (llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
+                llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+                gsmpl->cur.assign(1, llama_token_data{ id, 0.0f, 1.0f });
+                cur_p = { gsmpl->cur.data(), 1, 0, true };
+                return id;
+            }
+
+            gsmpl->set_logits(ctx, idx);
 
             for (size_t i = 0; i < cur_p.size; ++i) {
                 if (cur_p.data[i].id == id) {
@@ -647,6 +679,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             return id;
         }
     }
+
+    gsmpl->set_logits(ctx, idx);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
@@ -702,6 +736,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     result.reserve(idxs.size());
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const bool used_backend = llama_get_sampled_token_ith(ctx, idxs[0]) != LLAMA_TOKEN_NULL;
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
@@ -710,6 +745,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
         common_sampler_accept(gsmpl, id, true);
 
         result.push_back(id);
+
+        // stop accepting further backend-sampled draft tokens once a lazy grammar triggers
+        if (used_backend && gsmpl->grmr && !llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
+            break;
+        }
 
         // do not accept draft tokens after an EOG - they are not output but would stay in the context
         // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
@@ -754,6 +794,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     std::vector<llama_token_data> residual;
 
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+
+    const bool used_backend = llama_get_sampled_token_ith(ctx, idxs[0]) != LLAMA_TOKEN_NULL;
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
@@ -803,6 +845,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+            if (used_backend && gsmpl->grmr && !llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr)) {
+                break;
+            }
             continue;
         }
 

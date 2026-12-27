@@ -319,6 +319,122 @@ static void top_k_argsort_cuda(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Fast 2-pass top-k for small k <= 32 on wide rows (reads logits once instead of multiple radix passes).
+template <int BLOCK_SIZE, int NBLOCKS_PER_ROW>
+static __global__ void k_top_k_fast_p1(
+        const float * __restrict__ src,
+        float       * __restrict__ tmp_val,
+        int         * __restrict__ tmp_idx,
+        const int ncols,
+        const int k) {
+    const int row = blockIdx.y;
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * row_src = src + (size_t) row * ncols;
+    const int chunk = (ncols + NBLOCKS_PER_ROW - 1) / NBLOCKS_PER_ROW;
+    const int c0 = blk * chunk;
+    const int c1 = min(c0 + chunk, ncols);
+
+    float v0 = -INFINITY, v1 = -INFINITY;
+    int   i0 = -1,        i1 = -1;
+    for (int c = c0 + tid; c < c1; c += BLOCK_SIZE) {
+        const float v = row_src[c];
+        if (v > v0) {
+            v1 = v0; i1 = i0;
+            v0 = v;  i0 = c;
+        } else if (v > v1) {
+            v1 = v;  i1 = c;
+        }
+    }
+    __shared__ float sv[BLOCK_SIZE * 2];
+    __shared__ int   si[BLOCK_SIZE * 2];
+    sv[tid]              = v0; si[tid]              = i0;
+    sv[tid + BLOCK_SIZE] = v1; si[tid + BLOCK_SIZE] = i1;
+    __syncthreads();
+
+    const int out_base = (row * NBLOCKS_PER_ROW + blk) * k;
+    for (int step = 0; step < k; ++step) {
+        float bv = sv[tid];
+        int   bi = tid;
+        if (sv[tid + BLOCK_SIZE] > bv) {
+            bv = sv[tid + BLOCK_SIZE];
+            bi = tid + BLOCK_SIZE;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 32);
+            const int   oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        __shared__ float wv[BLOCK_SIZE / 32];
+        __shared__ int   wi[BLOCK_SIZE / 32];
+        if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = wv[0]; int gi = wi[0];
+            for (int w = 1; w < BLOCK_SIZE / 32; ++w) {
+                if (wv[w] > gv || (wv[w] == gv && wi[w] < gi)) { gv = wv[w]; gi = wi[w]; }
+            }
+            tmp_val[out_base + step] = gv;
+            tmp_idx[out_base + step] = si[gi];
+            sv[gi] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
+template <int BLOCK_SIZE>
+static __global__ void k_top_k_fast_p2(
+        const float * __restrict__ tmp_val,
+        const int   * __restrict__ tmp_idx,
+        int         * __restrict__ dst,
+        const int n_cand,
+        const int k) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * rv = tmp_val + (size_t) row * n_cand;
+    const int   * ri = tmp_idx + (size_t) row * n_cand;
+    int         * rd = dst     + (size_t) row * k;
+
+    __shared__ float sv[1024];
+    __shared__ int   si[1024];
+    for (int i = tid; i < n_cand; i += BLOCK_SIZE) {
+        sv[i] = rv[i];
+        si[i] = ri[i];
+    }
+    __syncthreads();
+
+    for (int step = 0; step < k; ++step) {
+        float bv = -INFINITY;
+        int   bi = -1;
+        for (int i = tid; i < n_cand; i += BLOCK_SIZE) {
+            const float v = sv[i];
+            if (v > bv || (v == bv && (bi < 0 || si[i] < si[bi]))) { bv = v; bi = i; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 32);
+            const int   oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || si[oi] < si[bi]))) { bv = ov; bi = oi; }
+        }
+        __shared__ float wv[BLOCK_SIZE / 32];
+        __shared__ int   wi[BLOCK_SIZE / 32];
+        if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = wv[0]; int gi = wi[0];
+            for (int w = 1; w < BLOCK_SIZE / 32; ++w) {
+                if (wv[w] > gv || (wv[w] == gv && wi[w] >= 0 && (gi < 0 || si[wi[w]] < si[gi]))) { gv = wv[w]; gi = wi[w]; }
+            }
+            rd[step] = si[gi];
+            sv[gi]   = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+#endif // GGML_USE_HIP
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -334,6 +450,20 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+#if defined(GGML_USE_HIP)
+    if (k >= 1 && k <= 32 && nrows >= 1 && nrows <= 64 && ncols > 4096) {
+        constexpr int NBLK = 32; // 32 * k <= 1024 fits in p2 shared memory
+        const int n_cand = NBLK * (int) k;
+        ggml_cuda_pool_alloc<float> tv_alloc(pool, (size_t) nrows * n_cand);
+        ggml_cuda_pool_alloc<int>   ti_alloc(pool, (size_t) nrows * n_cand);
+        k_top_k_fast_p1<256, NBLK><<<dim3(NBLK, (unsigned) nrows), 256, 0, stream>>>(
+            src0_d, tv_alloc.get(), ti_alloc.get(), (int) ncols, (int) k);
+        k_top_k_fast_p2<256><<<(unsigned) nrows, 256, 0, stream>>>(
+            tv_alloc.get(), ti_alloc.get(), dst_d, n_cand, (int) k);
+        return;
+    }
+#endif
 
     const int device = ggml_cuda_get_device();
 

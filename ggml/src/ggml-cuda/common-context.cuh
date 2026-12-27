@@ -298,4 +298,33 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // Persistent quantized src1 cache shared by consecutive mmq-few WMMA projections.
+    int4 *       mmq_few_y_buf       = nullptr;
+    size_t       mmq_few_y_cap_int4  = 0;
+    bool         mmq_few_y_valid     = false;
+    const void * mmq_few_y_src_ptr   = nullptr;
+    size_t       mmq_few_y_src_bytes = 0;
+    int64_t      mmq_few_y_ne[4]     = {0, 0, 0, 0};
+    size_t       mmq_few_y_sb[3]     = {0, 0, 0};
+    int          mmq_few_y_src_type  = -1;
+    int          mmq_few_y_ds_layout = -1;
+    int          mmq_few_y_stream_no = -1;
+
+    void mmq_few_y_invalidate() {
+        mmq_few_y_valid = false;
+    }
+
+    void mmq_few_y_invalidate_if_overlaps(const ggml_tensor * dst) {
+        if (!mmq_few_y_valid || !dst || !dst->data) {
+            return;
+        }
+        const uintptr_t a0 = (uintptr_t) mmq_few_y_src_ptr;
+        const uintptr_t a1 = a0 + mmq_few_y_src_bytes;
+        const uintptr_t b0 = (uintptr_t) dst->data;
+        const uintptr_t b1 = b0 + ggml_nbytes(dst);
+        if (a0 < b1 && b0 < a1) {
+            mmq_few_y_valid = false;
+        }
+    }
 };

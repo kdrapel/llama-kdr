@@ -2718,6 +2718,7 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+            use_backend_sampling &= common_sampler_can_use_backend_sampling(slot.smpl.get());
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
@@ -5757,6 +5758,10 @@ private:
 
             common_sampler_accept(slot.smpl.get(), id, true);
 
+            if (slot.task->params.sampling.backend_sampling && !common_sampler_can_use_backend_sampling(slot.smpl.get())) {
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            }
+
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
@@ -5875,6 +5880,10 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+
+                if (slot.task->params.sampling.backend_sampling && !common_sampler_can_use_backend_sampling(slot.smpl.get())) {
+                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                }
 
                 slot.spec_draft = std::move(accepted);
             }

@@ -1093,7 +1093,9 @@ static void llama_sampler_greedy_backend_apply(
         ggml_set_name(curl, "greedy_sampled_token");
     }
 
-    data->sampled = curl;
+    data->sampled    = curl;
+    data->logits     = nullptr;
+    data->candidates = nullptr;
 }
 
 static struct llama_sampler_i llama_sampler_greedy_i = {
@@ -1439,6 +1441,32 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
             ctx->n_backend_draws_generated = 0;
             ctx->n_backend_draws_committed = 0;
         }
+    }
+}
+
+void llama_sampler_backend_deinit(llama_sampler * sampler) {
+    if (!sampler) {
+        return;
+    }
+
+    if (sampler->iface == &llama_sampler_chain_i) {
+        auto * chain = (llama_sampler_chain *) sampler->ctx;
+        for (auto & entry : chain->samplers) {
+            if (entry.is_backend) {
+                if (entry.ptr->iface->backend_reset) {
+                    entry.ptr->iface->backend_reset(entry.ptr);
+                }
+                llama_sampler_backend_deinit(entry.ptr);
+                entry.is_backend = false;
+            }
+        }
+        chain->is_init = false;
+        chain->n_nodes = 0;
+    } else if (sampler->iface == &llama_sampler_dist_i) {
+        auto * ctx = (llama_sampler_dist *) sampler->ctx;
+        ctx->backend_transactional = false;
+        ctx->n_backend_draws_generated = 0;
+        ctx->n_backend_draws_committed = 0;
     }
 }
 
@@ -2822,6 +2850,14 @@ struct llama_sampler * llama_sampler_init_grammar_lazy_patterns(
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens) {
     return llama_sampler_init_grammar_impl(vocab, grammar_str, grammar_root, /* lazy= */ true, trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
+}
+
+bool llama_sampler_grammar_is_awaiting_trigger(const struct llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    return ctx && ctx->grammar && ctx->grammar->lazy && ctx->grammar->awaiting_trigger;
 }
 
 // penalties

@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// returns true when backend sampling is enabled and no active grammar/reasoning-budget blocks it
+bool common_sampler_can_use_backend_sampling(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

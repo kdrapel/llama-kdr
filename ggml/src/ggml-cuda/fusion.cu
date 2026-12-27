@@ -2707,6 +2707,47 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_RMS_NORM && i + 5 <= cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_MUL && cgraph->nodes[i + 2]->op == GGML_OP_ADD &&
+        cgraph->nodes[i + 3]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 4]->op == GGML_OP_MUL) {
+        ggml_tensor * rms1 = cgraph->nodes[i + 0];
+        ggml_tensor * mul1 = cgraph->nodes[i + 1];
+        ggml_tensor * add  = cgraph->nodes[i + 2];
+        ggml_tensor * rms2 = cgraph->nodes[i + 3];
+        ggml_tensor * mul2 = cgraph->nodes[i + 4];
+        if ((mul1->src[0] == rms1 || mul1->src[1] == rms1) &&
+            (add->src[0]  == mul1 || add->src[1]  == mul1) &&
+            rms2->src[0] == add &&
+            (mul2->src[0] == rms2 || mul2->src[1] == rms2)) {
+            const ggml_tensor * x   = rms1->src[0];
+            const ggml_tensor * w1  = mul1->src[0] == rms1 ? mul1->src[1] : mul1->src[0];
+            const ggml_tensor * res = add->src[0]  == mul1 ? add->src[1]  : add->src[0];
+            const ggml_tensor * w2  = mul2->src[0] == rms2 ? mul2->src[1] : mul2->src[0];
+            static constexpr ggml_op ops[5] = {
+                GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL
+            };
+            const int outs[2] = { i + 2, i + 4 };
+            const bool shape_ok = x && w1 && res && w2 &&
+                x->type == GGML_TYPE_F32 && w1->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 &&
+                add->type == GGML_TYPE_F32 && w2->type == GGML_TYPE_F32 && mul2->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(res) && ggml_is_contiguous(add) && ggml_is_contiguous(mul2) &&
+                ggml_is_contiguous(w1) && ggml_is_contiguous(w2) &&
+                x->ne[0] % 4 == 0 && x->ne[0] <= 16384 && x->ne[1] >= 3 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                ggml_are_same_shape(x, res) && ggml_are_same_shape(x, add) && ggml_are_same_shape(x, mul2) &&
+                w1->ne[0] == x->ne[0] && w1->ne[1] == 1 && w1->ne[2] == 1 && w1->ne[3] == 1 &&
+                w2->ne[0] == x->ne[0] && w2->ne[1] == 1 && w2->ne[2] == 1 && w2->ne[3] == 1 &&
+                ((uintptr_t) x->data % 16 == 0) && ((uintptr_t) res->data % 16 == 0) &&
+                ((uintptr_t) w1->data % 16 == 0) && ((uintptr_t) w2->data % 16 == 0) &&
+                ((uintptr_t) add->data % 16 == 0) && ((uintptr_t) mul2->data % 16 == 0) &&
+                !ggml_cuda_tensors_overlap(mul2, x) && !ggml_cuda_tensors_overlap(mul2, res) &&
+                !ggml_cuda_tensors_overlap(mul2, add) && !ggml_cuda_tensors_overlap(add, w2);
+            if (shape_ok && ggml_can_fuse_subgraph(cgraph, i, 5, ops, outs, 2)) {
+                ggml_cuda_op_rms_norm_post_add_pre(*cuda_ctx, rms1, mul1, add, rms2, mul2);
+                return 4;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -2818,6 +2859,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
+            }
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 4 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL && cgraph->nodes[i + 2]->op == GGML_OP_ADD &&
+            cgraph->nodes[i + 3]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 4]->op == GGML_OP_MUL) {
+            ggml_tensor * rms1 = cgraph->nodes[i + 0];
+            ggml_tensor * mul1 = cgraph->nodes[i + 1];
+            ggml_tensor * add  = cgraph->nodes[i + 2];
+            ggml_tensor * mul2 = cgraph->nodes[i + 4];
+            if ((mul1->src[0] == rms1 || mul1->src[1] == rms1) &&
+                (add->src[0] == mul1 || add->src[1] == mul1) &&
+                cgraph->nodes[i + 3]->src[0] == add) {
+                ggml_tensor * res = add->src[0] == mul1 ? add->src[1] : add->src[0];
+                params->add_alloc_dep(params->user_data, rms1->src[0], mul2);
+                params->add_alloc_dep(params->user_data, res,          mul2);
+                params->add_alloc_dep(params->user_data, add,          mul2);
             }
         }
 

@@ -1,6 +1,11 @@
 #include "common-context.cuh"
 #include "argsort.cuh"
 
+#ifdef GGML_USE_HIP
+#    include <rocprim/device/device_radix_sort.hpp>
+#    include <rocprim/device/device_segmented_radix_sort.hpp>
+#endif
+
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
     // strided_iterator was added in CCCL 3.1
@@ -265,6 +270,170 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     }
 }
 
+#ifdef GGML_USE_HIP
+// Fast path for post-top-k rows: when <= 1024 entries per row are finite,
+// compact finite indices, bitonic-sort them in shared memory, and fill the tail.
+static constexpr int SPARSE_SORT_MAX = 1024;
+
+static __global__ void k_count_finite_rows(const float * __restrict__ x, int * __restrict__ counts, const int ncols, const int nrows) {
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const float * xr = x + (int64_t) row * ncols;
+    int c = 0;
+    for (int i = threadIdx.x; i < ncols; i += blockDim.x) {
+        if (isfinite(xr[i])) c++;
+    }
+    __shared__ int sm[32];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) c += __shfl_down(c, off, 32);
+    if (lane == 0) sm[wid] = c;
+    __syncthreads();
+    if (wid == 0) {
+        int tot = (lane < (blockDim.x >> 5)) ? sm[lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) tot += __shfl_down(tot, off, 32);
+        if (lane == 0) counts[row] = tot;
+    }
+}
+
+template <ggml_sort_order order>
+static __global__ void k_argsort_sparse_f32_i32(const float * __restrict__ x, int * __restrict__ dst, const int ncols, const int nrows) {
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const float * xr = x + (int64_t) row * ncols;
+    int * dr = dst + (int64_t) row * ncols;
+
+    __shared__ int s_idx[SPARSE_SORT_MAX];
+    __shared__ float s_val[SPARSE_SORT_MAX];
+    __shared__ int s_cnt;
+    __shared__ int s_tail;
+
+    if (threadIdx.x == 0) {
+        s_cnt = 0;
+        s_tail = 0;
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < ncols; i += blockDim.x) {
+        const float v = xr[i];
+        if (isfinite(v)) {
+            const int pos = atomicAdd(&s_cnt, 1);
+            if (pos < SPARSE_SORT_MAX) {
+                s_idx[pos] = i;
+                s_val[pos] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_fin = min(s_cnt, SPARSE_SORT_MAX);
+    int n_pad = 1;
+    while (n_pad < n_fin) n_pad <<= 1;
+    for (int i = n_fin + threadIdx.x; i < n_pad; i += blockDim.x) {
+        s_idx[i] = ncols;
+        s_val[i] = (order == GGML_SORT_ORDER_ASC) ? INFINITY : -INFINITY;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= n_pad; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int col = threadIdx.x; col < n_pad; col += blockDim.x) {
+                const int ixj = col ^ j;
+                if (ixj > col) {
+                    const bool asc = ((col & k) == 0);
+                    const float a = s_val[col], b = s_val[ixj];
+                    const int ia = s_idx[col], ib = s_idx[ixj];
+                    bool swap_cond;
+                    if (order == GGML_SORT_ORDER_ASC) {
+                        swap_cond = asc ? (ia >= ncols || (ib < ncols && (a > b || (a == b && ia > ib))))
+                                        : (ib >= ncols || (ia < ncols && (a < b || (a == b && ia < ib))));
+                    } else {
+                        swap_cond = asc ? (ia >= ncols || (ib < ncols && (a < b || (a == b && ia > ib))))
+                                        : (ib >= ncols || (ia < ncols && (a > b || (a == b && ia < ib))));
+                    }
+                    if (swap_cond) {
+                        s_val[col] = b; s_val[ixj] = a;
+                        s_idx[col] = ib; s_idx[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (order == GGML_SORT_ORDER_DESC) {
+        for (int i = threadIdx.x; i < n_fin; i += blockDim.x) {
+            dr[i] = s_idx[i];
+        }
+        if (threadIdx.x == 0) s_tail = n_fin;
+        __syncthreads();
+        for (int i = threadIdx.x; i < ncols; i += blockDim.x) {
+            if (!isfinite(xr[i])) {
+                const int pos = atomicAdd(&s_tail, 1);
+                if (pos < ncols) dr[pos] = i;
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < ncols; i += blockDim.x) {
+            if (!isfinite(xr[i])) {
+                const int pos = atomicAdd(&s_tail, 1);
+                if (pos < ncols) dr[pos] = i;
+            }
+        }
+        __syncthreads();
+        const int base = s_tail;
+        for (int i = threadIdx.x; i < n_fin; i += blockDim.x) {
+            if (base + i < ncols) dr[base + i] = s_idx[i];
+        }
+    }
+}
+
+static void argsort_f32_i32_hip_rocprim(ggml_cuda_pool & pool,
+                                        const float *    x,
+                                        int *            dst,
+                                        const int        ncols,
+                                        const int        nrows,
+                                        ggml_sort_order  order,
+                                        cudaStream_t     stream) {
+    ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, (size_t) ncols * nrows);
+    ggml_cuda_pool_alloc<float> temp_keys_out_alloc(pool, (size_t) ncols * nrows);
+    int *   temp_indices  = temp_indices_alloc.get();
+    float * temp_keys_out = temp_keys_out_alloc.get();
+
+    const int block_size = 256;
+    const dim3 grid_size((ncols + block_size - 1) / block_size, nrows);
+    init_indices<<<grid_size, block_size, 0, stream>>>(temp_indices, ncols, nrows);
+
+    size_t temp_storage_bytes = 0;
+    if (nrows == 1) {
+        if (order == GGML_SORT_ORDER_ASC) {
+            CUDA_CHECK(rocprim::radix_sort_pairs(nullptr, temp_storage_bytes, x, temp_keys_out, temp_indices, dst, ncols, 0, 32, stream));
+            ggml_cuda_pool_alloc<uint8_t> tmp(pool, temp_storage_bytes);
+            CUDA_CHECK(rocprim::radix_sort_pairs(tmp.get(), temp_storage_bytes, x, temp_keys_out, temp_indices, dst, ncols, 0, 32, stream));
+        } else {
+            CUDA_CHECK(rocprim::radix_sort_pairs_desc(nullptr, temp_storage_bytes, x, temp_keys_out, temp_indices, dst, ncols, 0, 32, stream));
+            ggml_cuda_pool_alloc<uint8_t> tmp(pool, temp_storage_bytes);
+            CUDA_CHECK(rocprim::radix_sort_pairs_desc(tmp.get(), temp_storage_bytes, x, temp_keys_out, temp_indices, dst, ncols, 0, 32, stream));
+        }
+    } else {
+        ggml_cuda_pool_alloc<int> offsets_alloc(pool, nrows + 1);
+        int * offsets = offsets_alloc.get();
+        const dim3 off_grid((nrows + 1 + block_size - 1) / block_size);
+        init_offsets<<<off_grid, block_size, 0, stream>>>(offsets, ncols, nrows);
+
+        if (order == GGML_SORT_ORDER_ASC) {
+            CUDA_CHECK(rocprim::segmented_radix_sort_pairs(nullptr, temp_storage_bytes, x, temp_keys_out, temp_indices, dst, (unsigned int) (ncols * nrows), (unsigned int) nrows, offsets, offsets + 1, 0, 32, stream));
+            ggml_cuda_pool_alloc<uint8_t> tmp(pool, temp_storage_bytes);
+            CUDA_CHECK(rocprim::segmented_radix_sort_pairs(tmp.get(), temp_storage_bytes, x, temp_keys_out, temp_indices, dst, (unsigned int) (ncols * nrows), (unsigned int) nrows, offsets, offsets + 1, 0, 32, stream));
+        } else {
+            CUDA_CHECK(rocprim::segmented_radix_sort_pairs_desc(nullptr, temp_storage_bytes, x, temp_keys_out, temp_indices, dst, (unsigned int) (ncols * nrows), (unsigned int) nrows, offsets, offsets + 1, 0, 32, stream));
+            ggml_cuda_pool_alloc<uint8_t> tmp(pool, temp_storage_bytes);
+            CUDA_CHECK(rocprim::segmented_radix_sort_pairs_desc(tmp.get(), temp_storage_bytes, x, temp_keys_out, temp_indices, dst, (unsigned int) (ncols * nrows), (unsigned int) nrows, offsets, offsets + 1, 0, 32, stream));
+        }
+    }
+}
+#endif
+
 void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const float * src0_d = (const float *)src0->data;
@@ -300,6 +469,55 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         argsort_f32_i32_cuda_cub(pool, src0_d, (int *) dst_d, ncols, iter_nrows, order, stream);
 
+        src0_d += ncols * iter_nrows;
+        dst_d  += ncols * iter_nrows;
+    }
+#elif defined(GGML_USE_HIP)
+    const int    ncols_pad      = next_power_of_2(ncols);
+    const size_t shared_mem     = ncols_pad * sizeof(int);
+    const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+    if (shared_mem <= max_shared_mem && ncols <= 1024) {
+        argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
+        return;
+    }
+    // Use sparse finite-element path when not capturing; during capture reuse the last decision to avoid D2H sync.
+    static thread_local bool last_was_sparse = false;
+    bool is_capturing = false;
+#ifdef USE_CUDA_GRAPH
+    hipStreamCaptureStatus cap_st;
+    CUDA_CHECK(hipStreamIsCapturing(stream, &cap_st));
+    is_capturing = (cap_st != hipStreamCaptureStatusNone);
+#endif
+    bool use_sparse = false;
+    if (ncols >= 8192 && nrows <= 64) {
+        if (!is_capturing) {
+            ggml_cuda_pool_alloc<int> cnt_alloc(ctx.pool(), nrows);
+            k_count_finite_rows<<<nrows, 256, 0, stream>>>(src0_d, cnt_alloc.get(), ncols, nrows);
+            std::vector<int> h_cnt(nrows);
+            CUDA_CHECK(cudaMemcpyAsync(h_cnt.data(), cnt_alloc.get(), nrows * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            use_sparse = true;
+            for (int c : h_cnt) {
+                if (c > SPARSE_SORT_MAX) { use_sparse = false; break; }
+            }
+            last_was_sparse = use_sparse;
+        } else {
+            use_sparse = last_was_sparse;
+        }
+    }
+    if (use_sparse) {
+        if (order == GGML_SORT_ORDER_DESC) {
+            k_argsort_sparse_f32_i32<GGML_SORT_ORDER_DESC><<<nrows, 256, 0, stream>>>(src0_d, (int *) dst_d, ncols, nrows);
+        } else {
+            k_argsort_sparse_f32_i32<GGML_SORT_ORDER_ASC><<<nrows, 256, 0, stream>>>(src0_d, (int *) dst_d, ncols, nrows);
+        }
+        return;
+    }
+    const int chunk_nrows = ggml_cuda_chunk_nrows(src0->nb[1], nrows);
+    ggml_cuda_pool & pool = ctx.pool();
+    for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+        int iter_nrows = std::min((int64_t) chunk_nrows, nrows - i);
+        argsort_f32_i32_hip_rocprim(pool, src0_d, (int *) dst_d, ncols, iter_nrows, order, stream);
         src0_d += ncols * iter_nrows;
         dst_d  += ncols * iter_nrows;
     }

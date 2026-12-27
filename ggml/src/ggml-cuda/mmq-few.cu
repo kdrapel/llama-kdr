@@ -2337,59 +2337,113 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     cudaStream_t stream = ctx.stream();
 
     const int nunits = ne00 / QK_K;
+    const int64_t need_int4 = int64_t(ne12) * ne13 * nunits * MMQ_FEW_WMMA_Q8_1_INT4;
+    const mmq_q8_1_ds_layout ds_layout = mmq_few_ds_layout(src0->type);
 
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
-    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
-        ne11, ne12, ne13, stream);
+    bool is_capturing = false;
+#ifdef USE_CUDA_GRAPH
+#    if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap_st;
+    CUDA_CHECK(hipStreamIsCapturing(stream, &cap_st));
+    is_capturing = (cap_st != hipStreamCaptureStatusNone);
+#    else
+    cudaStreamCaptureStatus cap_st;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &cap_st));
+    is_capturing = (cap_st != cudaStreamCaptureStatusNone);
+#    endif
+#endif
+
+    constexpr size_t CACHE_CAP_INT4 = 262144; // 4 MiB
+    const bool use_cache = (ctx.curr_stream_no == 0) && (need_int4 <= (int64_t) CACHE_CAP_INT4) &&
+                           (ctx.mmq_few_y_buf != nullptr || !is_capturing);
+
+    int4 * src1_q_ptr = nullptr;
+    ggml_cuda_pool_alloc<int4> src1_q_tmp(ctx.pool());
+
+    if (use_cache) {
+        if (ctx.mmq_few_y_buf == nullptr) {
+            CUDA_CHECK(cudaMalloc(&ctx.mmq_few_y_buf, CACHE_CAP_INT4 * sizeof(int4)));
+            ctx.mmq_few_y_cap_int4 = CACHE_CAP_INT4;
+        }
+        src1_q_ptr = ctx.mmq_few_y_buf;
+        const bool cache_hit = ctx.mmq_few_y_valid &&
+            ctx.mmq_few_y_src_ptr   == src1->data &&
+            ctx.mmq_few_y_src_type  == (int) src1->type &&
+            ctx.mmq_few_y_ds_layout == (int) ds_layout &&
+            ctx.mmq_few_y_stream_no == ctx.curr_stream_no &&
+            ctx.mmq_few_y_ne[0]     == ne10 && ctx.mmq_few_y_ne[1] == ne11 &&
+            ctx.mmq_few_y_ne[2]     == ne12 && ctx.mmq_few_y_ne[3] == ne13 &&
+            ctx.mmq_few_y_sb[0]     == nb11 && ctx.mmq_few_y_sb[1] == nb12 &&
+            ctx.mmq_few_y_sb[2]     == nb13;
+        if (!cache_hit) {
+            quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q_ptr, ds_layout, ne10, nb11/nb10, nb12/nb10, nb13/nb10,
+                ne11, ne12, ne13, stream);
+            ctx.mmq_few_y_valid     = true;
+            ctx.mmq_few_y_src_ptr   = src1->data;
+            ctx.mmq_few_y_src_bytes = ggml_nbytes(src1);
+            ctx.mmq_few_y_ne[0]     = ne10; ctx.mmq_few_y_ne[1] = ne11;
+            ctx.mmq_few_y_ne[2]     = ne12; ctx.mmq_few_y_ne[3] = ne13;
+            ctx.mmq_few_y_sb[0]     = nb11; ctx.mmq_few_y_sb[1] = nb12;
+            ctx.mmq_few_y_sb[2]     = nb13;
+            ctx.mmq_few_y_src_type  = (int) src1->type;
+            ctx.mmq_few_y_ds_layout = (int) ds_layout;
+            ctx.mmq_few_y_stream_no = ctx.curr_stream_no;
+        }
+    } else {
+        src1_q_tmp.alloc(need_int4);
+        src1_q_ptr = src1_q_tmp.get();
+        quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q_ptr, ds_layout, ne10, nb11/nb10, nb12/nb10, nb13/nb10,
+            ne11, ne12, ne13, stream);
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q4_0:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_0>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_0>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q8_0:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q2_0:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_0>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_0>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q2_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q2_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q3_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ1_S:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ1_S>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ1_S>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ1_M:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ1_M>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ1_M>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ2_XXS:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XXS>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XXS>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ2_XS:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XS>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_XS>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ2_S:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_S>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ2_S>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ3_XXS:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ3_XXS>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ3_XXS>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ3_S:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q4_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q5_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q6_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ4_NL:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q_ptr, stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA");
