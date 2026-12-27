@@ -1052,7 +1052,10 @@ bool llama_engram_graft::load(
     impl->recipient_valid.assign(n_rec_vocab, 0);
     size_t n_mapped = 0;
     for (uint32_t tid = 0; tid < n_rec_vocab; ++tid) {
-        if (static_cast<llama_token>(tid) == impl->bos_id || model.vocab.is_control(static_cast<llama_token>(tid))) {
+        const llama_token ltid = static_cast<llama_token>(tid);
+        const llama_token_attr attr = model.vocab.token_get_attr(ltid);
+        if (ltid == impl->bos_id ||
+            (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNUSED | LLAMA_TOKEN_ATTR_UNKNOWN))) {
             continue;
         }
         const char * text = model.vocab.token_get_text(static_cast<llama_token>(tid));
