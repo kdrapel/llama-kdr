@@ -9,6 +9,7 @@
 #include "mma.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <type_traits>
@@ -2221,6 +2222,156 @@ static __global__ void mul_mat_q_few_wmma(
 #endif // defined(AMD_WMMA_AVAILABLE)
 }
 
+// Fused up + gate + GLU variant of mul_mat_q_few_wmma: shares src1 loads and IQ grid tables across both projections.
+template <ggml_type type, bool half>
+__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_q_few_wmma_glu(
+        const char * x, const char * gate, const int4 * y_ptr, float * dst,
+        const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+        const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
+        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst,
+        const ggml_glu_op glu_op, const float glu_limit) {
+#if defined(AMD_WMMA_AVAILABLE)
+    constexpr int nwarps    = MMQ_FEW_NWARPS;
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int unit_size = mmq_few_unit_size_of<type>();
+    constexpr int nv        = mmq_few_wmma_nv<half>();
+    static_assert(mmq_few_wmma_supported(type), "unsupported type");
+
+    extern __shared__ float buf_sum_mmq_few_wmma[];
+    [[maybe_unused]] __shared__ uint32_t grid_s[type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ? 2048 : (type == GGML_TYPE_IQ3_S ? 512 : (type == GGML_TYPE_IQ3_XXS ? 256 : 1))];
+    [[maybe_unused]] __shared__ uint64_t grid_iq2s_s[type == GGML_TYPE_IQ2_S ? 1024 : (type == GGML_TYPE_IQ2_XS ? 512 : (type == GGML_TYPE_IQ2_XXS ? 256 : 1))];
+    if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 2048; k += nwarps*warp_size) {
+            grid_s[k + tid] = iq1s_grid_gpu[k + tid];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        grid_s[tid]       = iq3xxs_grid[tid];
+        grid_s[tid + 128] = iq3xxs_grid[tid + 128];
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        grid_s[tid]       = iq3s_grid[tid];
+        grid_s[tid + 128] = iq3s_grid[tid + 128];
+        grid_s[tid + 256] = iq3s_grid[tid + 256];
+        grid_s[tid + 384] = iq3s_grid[tid + 384];
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 256; k += nwarps*warp_size) {
+            grid_iq2s_s[k + tid] = iq2xxs_grid[k + tid];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 512; k += nwarps*warp_size) {
+            grid_iq2s_s[k + tid] = iq2xs_grid[k + tid];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+        for (int k = 0; k < 1024; k += nwarps*warp_size) {
+            grid_iq2s_s[k + tid] = iq2s_grid[k + tid];
+        }
+        __syncthreads();
+    }
+
+    const int row0        = blockIdx.x*MMQ_FEW_NROWS;
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int nchannels   = gridDim.y;
+
+    const int64_t x_off = int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
+    x    += x_off;
+    gate += x_off;
+    dst  += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*MMQ_FEW_WMMA_Q8_1_INT4;
+
+    const int64_t row_off = int64_t(min(row0 + int(threadIdx.x) % 16, nrows_x - 1))*stride_row_x;
+    const char * xr_up   = x    + row_off;
+    const char * xr_gate = gate + row_off;
+
+    float sum[8] = {0.0f};
+    float * buf_sum = buf_sum_mmq_few_wmma;
+    float * buf_up  = buf_sum + (nwarps - 1)*8*warp_size;
+
+    // Pass 1: up projection.
+    for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
+        mmq_few_wmma_vec_dot<type, half>(xr_up + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum, grid_s, grid_iq2s_s);
+    }
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int v = 0; v < nv; ++v) {
+            buf_sum[((threadIdx.y - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y == 0) {
+#pragma unroll
+        for (int w = 0; w < nwarps - 1; ++w) {
+#pragma unroll
+            for (int v = 0; v < nv; ++v) {
+                sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < nv; ++v) {
+            buf_up[v*warp_size + threadIdx.x] = sum[v];
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: gate projection.
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] = 0.0f;
+    }
+    for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
+        mmq_few_wmma_vec_dot<type, half>(xr_gate + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum, grid_s, grid_iq2s_s);
+    }
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int v = 0; v < nv; ++v) {
+            buf_sum[((threadIdx.y - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+#pragma unroll
+    for (int w = 0; w < nwarps - 1; ++w) {
+#pragma unroll
+        for (int v = 0; v < nv; ++v) {
+            sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
+        }
+    }
+
+    const int i = row0 + mmq_few_tile_c::get_j(0);
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+        const int j = mmq_few_tile_c::get_i(v);
+        if (i < nrows_x && j < ncols_dst) {
+            const float up_val = buf_up[v*warp_size + threadIdx.x];
+            dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_op_glu_single(glu_op, sum[v], up_val, glu_limit);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, gate, y_ptr, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_dst,
+        glu_op, glu_limit);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_AVAILABLE)
+}
+
 // ggml_is_constant (static in ggml.c) on the tensor that a view points to
 static bool mmq_few_is_constant(const ggml_tensor * src0) {
     const ggml_tensor * x_root = src0->view_src ? src0->view_src : src0;
@@ -2331,6 +2482,35 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
     }
 }
 
+template <ggml_type type, bool half>
+static void launch_mul_mat_q_few_wmma_glu(const ggml_tensor * src0, const ggml_tensor * gate, const ggml_tensor * src1, ggml_tensor * dst,
+        const int4 * src1_q, const ggml_glu_op glu_op, const float glu_limit, cudaStream_t stream) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+
+    const int nunits = ne00 / QK_K;
+    const int shared_bytes = MMQ_FEW_WMMA_NBYTES_SHARED + 8*WARP_SIZE*sizeof(float);
+
+    const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
+    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, shared_bytes, stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few_wmma_glu<type, half>, params,
+        (const char *) src0->data, (const char *) gate->data, src1_q, (float *) dst->data,
+        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
+        (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
+        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)),
+        glu_op, glu_limit);
+}
+
+template <ggml_type type>
+static void launch_mul_mat_q_few_wmma_glu_switch_ncols(const ggml_tensor * src0, const ggml_tensor * gate, const ggml_tensor * src1, ggml_tensor * dst,
+        const int4 * src1_q, const ggml_glu_op glu_op, const float glu_limit, cudaStream_t stream) {
+    if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
+        launch_mul_mat_q_few_wmma_glu<type, true>(src0, gate, src1, dst, src1_q, glu_op, glu_limit, stream);
+    } else {
+        launch_mul_mat_q_few_wmma_glu<type, false>(src0, gate, src1, dst, src1_q, glu_op, glu_limit, stream);
+    }
+}
+
 // Min. and max. number of src1 columns for RDNA3 and RDNA4, 0 if the type is not supported.
 // Below the min. MMVQ is faster, above the max. MMQ. Q8_0 would need more than 16 columns to beat MMQ.
 static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
@@ -2378,7 +2558,8 @@ static bool mmq_few_use_wmma(const int cc) {
     return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
-static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(ne11 <= MMQ_FEW_WMMA_NCOLS);
@@ -2444,6 +2625,66 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
         src1_q_ptr = src1_q_tmp.get();
         quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q_ptr, ds_layout, ne10, nb11/nb10, nb12/nb10, nb13/nb10,
             ne11, ne12, ne13, stream);
+    }
+
+    if (fusion && fusion->gate) {
+        GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
+        switch (src0->type) {
+            case GGML_TYPE_Q4_0:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q4_0>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q8_0:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q8_0>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q2_0:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q2_0>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q2_K:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q2_K>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q3_K:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q3_K>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ1_S:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ1_S>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ1_M:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ1_M>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ2_XXS:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ2_XXS>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ2_XS:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ2_XS>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ2_S:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ2_S>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ3_XXS:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ3_XXS>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ3_S:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ3_S>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q4_K:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q4_K>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q5_K:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q5_K>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_Q6_K:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_Q6_K>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ4_NL:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ4_NL>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            case GGML_TYPE_IQ4_XS:
+                launch_mul_mat_q_few_wmma_glu_switch_ncols<GGML_TYPE_IQ4_XS>(src0, fusion->gate, src1, dst, src1_q_ptr, fusion->glu_op, fusion->glu_limit, stream);
+                break;
+            default:
+                GGML_ABORT("unsupported type for fused few-row MMQ with WMMA");
+        }
+        return;
     }
 
     switch (src0->type) {
@@ -2525,8 +2766,8 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(ne00 % QK_K == 0);
 
     if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
-        GGML_ASSERT(!ids && !fusion);
-        ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
+        GGML_ASSERT(!ids && (!fusion || fusion->gate != nullptr));
+        ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst, fusion);
         return;
     }
 
@@ -2762,7 +3003,34 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+bool ggml_cuda_mmq_few_wmma_fusion_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int cc) {
+    if (!mmq_few_use_wmma(cc) || up->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * x_up = up->src[0];
+    const ggml_tensor * y    = up->src[1];
+    if (mmq_few_wmma_ncols_range(x_up->type, cc).x <= 0 || x_up->ne[0] % QK_K != 0) {
+        return false;
+    }
+    if ((y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16) || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0)) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI &&
+        (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
+        return false;
+    }
+    return true;
+}
+
 #else // !defined(GGML_USE_MUSA)
+
+bool ggml_cuda_mmq_few_wmma_fusion_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int cc) {
+    GGML_UNUSED_VARS(up, gate, glu, cc);
+    return false;
+}
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
