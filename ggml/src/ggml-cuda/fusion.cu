@@ -327,6 +327,42 @@ static bool ggml_cuda_should_fuse_mul_mat_q_few_wmma(const ggml_tensor * up, con
            ggml_cuda_should_use_mmq_few(gate->src[0], gate->src[1], nullptr, gate, cc);
 }
 
+static bool ggml_cuda_match_mul_mat_q_few_wmma_multi(const ggml_cgraph * cgraph, int i, int n, int cc, bool check_batch) {
+    if ((!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc)) || (n != 2 && n != 3)) {
+        return false;
+    }
+    if (i + n > cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * first = cgraph->nodes[i];
+    if (first->op != GGML_OP_MUL_MAT || first->type != GGML_TYPE_F32 ||
+        ggml_get_src_scale(first, 0) || ggml_get_op_params_i32(first, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+    const ggml_tensor * src1 = first->src[1];
+    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const ggml_type src0_type = first->src[0]->type;
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * node = cgraph->nodes[i + k];
+        if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 ||
+            node->src[1] != src1 || node->src[0]->type != src0_type ||
+            ggml_get_src_scale(node, 0) || ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE) {
+            return false;
+        }
+        for (int a = 0; a < k; ++a) {
+            if (cgraph->nodes[i + a] == node->src[0] || cgraph->nodes[i + a] == src1) {
+                return false;
+            }
+        }
+        if (check_batch && !ggml_cuda_should_use_mmq_few(node->src[0], src1, nullptr, node, cc)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
                                                 const ggml_tensor * view,
                                                 const ggml_tensor * set_rows) {
@@ -2709,6 +2745,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
+    // Multi-output RDNA3/4 WMMA few-row MMQ (e.g. Q+K+V or K+V sharing src1 and weight type).
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        for (int n : { 3, 2 }) {
+            if (ggml_cuda_match_mul_mat_q_few_wmma_multi(cgraph, i, n, cc, true)) {
+                const ggml_tensor * src0s[3] = {};
+                ggml_tensor *       dsts[3]  = {};
+                for (int k = 0; k < n; ++k) {
+                    src0s[k] = cgraph->nodes[i + k]->src[0];
+                    dsts[k]  = cgraph->nodes[i + k];
+                }
+                ggml_cuda_mul_mat_q_few_multi(*cuda_ctx, src0s, node->src[1], dsts, n);
+                return n - 1;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
         return 4;
@@ -2888,6 +2941,20 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                         ggml_cuda_mmq_few_wmma_fusion_supported(up, gate, glu, cc)))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
+                continue;
+            }
+        }
+
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            if (ggml_cuda_match_mul_mat_q_few_wmma_multi(cgraph, i, 3, cc, false)) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+            if (ggml_cuda_match_mul_mat_q_few_wmma_multi(cgraph, i, 2, cc, false)) {
+                add_alloc_deps(i, i + 1);
+                i += 1;
                 continue;
             }
         }
