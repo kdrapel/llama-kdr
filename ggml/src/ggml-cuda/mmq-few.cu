@@ -1523,17 +1523,13 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq1_m(const char * x
 }
 
 // Q2_K has a 4-bit scale and 4-bit min per 16 values, one WMMA per half of a sub-block.
+// Fold sc (0..15) into 2-bit q (0..3) (max 45 <= 127, no byte carry) and mn (0..15) into 0x01010101
+// so both halves accumulate into one C and one S tile.
 template <bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q2_K(const char * x, const int4 * y, float (&sum)[8]) {
     const block_q2_K * bx = (const block_q2_K *) x;
     const float2 dm = __half22float2(bx->dm);
     const int i0 = 2*(threadIdx.x / 16);
-
-    int ones[MMQ_FEW_WMMA_NE];
-#pragma unroll
-    for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
-        ones[i] = 0x01010101;
-    }
 
     float sum_d[8] = {0.0f};
     float sum_m[8] = {0.0f};
@@ -1551,29 +1547,36 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q2_K(const char * x,
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int s = 4*n + j;
+            const uint32_t sc_lo = bx->scales[2*s + 0] & 0x0Fu;
+            const uint32_t sc_hi = bx->scales[2*s + 1] & 0x0Fu;
+            const uint32_t mn_lo = bx->scales[2*s + 0] >> 4;
+            const uint32_t mn_hi = bx->scales[2*s + 1] >> 4;
+
             int b_lo[MMQ_FEW_WMMA_NE];
             int b_hi[MMQ_FEW_WMMA_NE];
+            int m_lo[MMQ_FEW_WMMA_NE];
+            int m_hi[MMQ_FEW_WMMA_NE];
+            const int m_lo_v = int(mn_lo * 0x01010101u);
+            const int m_hi_v = int(mn_hi * 0x01010101u);
 #pragma unroll
             for (int i = 0; i < MMQ_FEW_WMMA_NE; ++i) {
-                b_lo[i] = (qs_lo[i] >> (2*j)) & 0x03030303;
-                b_hi[i] = (qs_hi[i] >> (2*j)) & 0x03030303;
+                b_lo[i] = int(uint32_t((qs_lo[i] >> (2*j)) & 0x03030303) * sc_lo);
+                b_hi[i] = int(uint32_t((qs_hi[i] >> (2*j)) & 0x03030303) * sc_hi);
+                m_lo[i] = m_lo_v;
+                m_hi[i] = m_hi_v;
             }
-            const int sc_lo = bx->scales[2*s + 0] & 0x0F;
-            const int sc_hi = bx->scales[2*s + 1] & 0x0F;
-            const int mn_lo = bx->scales[2*s + 0] >> 4;
-            const int mn_hi = bx->scales[2*s + 1] >> 4;
 
             const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
-            mmq_few_tile_c C_lo, C_hi, S_lo, S_hi;
-            mmq_few_wmma(C_lo, yf.qs[0], b_lo);
-            mmq_few_wmma(C_hi, yf.qs[1], b_hi);
-            mmq_few_wmma(S_lo, yf.qs[0], ones);
-            mmq_few_wmma(S_hi, yf.qs[1], ones);
+            mmq_few_tile_c C, S;
+            mmq_few_wmma(C, yf.qs[0], b_lo);
+            mmq_few_wmma(C, yf.qs[1], b_hi);
+            mmq_few_wmma(S, yf.qs[0], m_lo);
+            mmq_few_wmma(S, yf.qs[1], m_hi);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
                 const float dy = mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v);
-                sum_d[v] += dy * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
-                sum_m[v] += dy * float(S_lo.x[v]*mn_lo + S_hi.x[v]*mn_hi);
+                sum_d[v] += dy * float(C.x[v]);
+                sum_m[v] += dy * float(S.x[v]);
             }
         }
     }
