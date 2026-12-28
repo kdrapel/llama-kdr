@@ -293,9 +293,21 @@ __global__ void residual_kv_reconstruct_kernel(
     __half * vo = v_out + size_t(h_local) * head_stride + size_t(tok_off) * tok_stride;
 
     if (is_ref) {
-        for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
-            ko[d] = rk[d];
-            vo[d] = rv[d];
+        if ((head_dim & 7u) == 0u) {
+            const uint32_t n_vec = head_dim >> 3u;
+            const uint4 * rkv = reinterpret_cast<const uint4 *>(rk);
+            const uint4 * rvv = reinterpret_cast<const uint4 *>(rv);
+            uint4 * kov = reinterpret_cast<uint4 *>(ko);
+            uint4 * vov = reinterpret_cast<uint4 *>(vo);
+            for (uint32_t i = tid; i < n_vec; i += blockDim.x) {
+                kov[i] = rkv[i];
+                vov[i] = rvv[i];
+            }
+        } else {
+            for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+                ko[d] = rk[d];
+                vo[d] = rv[d];
+            }
         }
         return;
     }
@@ -334,6 +346,210 @@ __global__ void residual_kv_reconstruct_kernel(
         vo[d] = __float2half(__half2float(rv[d]) + dv);
     }
 }
+
+// Fused single-launch per-layer prepare kernel for compact ResidualKV (1 warp per (token, head)):
+//   [0, compressed_end)                       -> reconstruct ref+res into scratch
+//   [compressed_end, pending_start)           -> restore window ring into scratch
+//   [pending_start, pending_start+pending_n)  -> save new scratch tokens into window ring
+__global__ void residual_kv_prepare_layer_kernel(
+        const __half   * __restrict__ ref_k,
+        const __half   * __restrict__ ref_v,
+        const uint8_t  * __restrict__ res_k,
+        const uint8_t  * __restrict__ res_v,
+        const uint16_t * __restrict__ ref_ids,
+        __half         * __restrict__ scratch_k,
+        __half         * __restrict__ scratch_v,
+        __half         * __restrict__ win_k,
+        __half         * __restrict__ win_v,
+        uint32_t head_slot_base,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        uint32_t max_tokens,
+        uint32_t max_refs,
+        uint32_t win_alloc,
+        uint32_t compressed_end,
+        uint32_t pending_start,
+        uint32_t total_end,
+        uint32_t bits,
+        uint32_t group_size,
+        uint32_t bytes_per_res_row) {
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t wid     = threadIdx.x >> 5u;
+    const uint32_t nwarps  = blockDim.x >> 5u;
+    const uint32_t tok_idx = blockIdx.x * nwarps + wid;
+    const uint32_t h_local = blockIdx.y;
+    if (tok_idx >= total_end || h_local >= n_heads) {
+        return;
+    }
+
+    const uint32_t tok_stride = n_heads * head_dim;
+    const size_t   sc_off     = size_t(tok_idx) * tok_stride + size_t(h_local) * head_dim;
+
+    // Region 3: save newly written scratch tokens into window ring.
+    if (tok_idx >= pending_start) {
+        const size_t w_off = size_t(tok_idx % win_alloc) * tok_stride + size_t(h_local) * head_dim;
+        if ((head_dim & 7u) == 0u) {
+            const uint32_t n_vec = head_dim >> 3u;
+            const uint4 * sk = reinterpret_cast<const uint4 *>(scratch_k + sc_off);
+            const uint4 * sv = reinterpret_cast<const uint4 *>(scratch_v + sc_off);
+            uint4 * wk = reinterpret_cast<uint4 *>(win_k + w_off);
+            uint4 * wv = reinterpret_cast<uint4 *>(win_v + w_off);
+            for (uint32_t i = lane; i < n_vec; i += 32u) {
+                wk[i] = sk[i];
+                wv[i] = sv[i];
+            }
+        } else {
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                win_k[w_off + d] = scratch_k[sc_off + d];
+                win_v[w_off + d] = scratch_v[sc_off + d];
+            }
+        }
+        return;
+    }
+
+    // Region 2: restore older uncompressed window tokens into scratch.
+    if (tok_idx >= compressed_end) {
+        const size_t w_off = size_t(tok_idx % win_alloc) * tok_stride + size_t(h_local) * head_dim;
+        if ((head_dim & 7u) == 0u) {
+            const uint32_t n_vec = head_dim >> 3u;
+            const uint4 * wk = reinterpret_cast<const uint4 *>(win_k + w_off);
+            const uint4 * wv = reinterpret_cast<const uint4 *>(win_v + w_off);
+            uint4 * sk = reinterpret_cast<uint4 *>(scratch_k + sc_off);
+            uint4 * sv = reinterpret_cast<uint4 *>(scratch_v + sc_off);
+            for (uint32_t i = lane; i < n_vec; i += 32u) {
+                sk[i] = wk[i];
+                sv[i] = wv[i];
+            }
+        } else {
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                scratch_k[sc_off + d] = win_k[w_off + d];
+                scratch_v[sc_off + d] = win_v[w_off + d];
+            }
+        }
+        return;
+    }
+
+    // Region 1: reconstruct compressed history [0, compressed_end) into scratch.
+    const uint32_t head_slot = head_slot_base + h_local;
+    const uint16_t raw_id    = ref_ids[size_t(head_slot) * max_tokens + tok_idx];
+    const uint32_t ref_idx   = raw_id & RKV_REF_MASK;
+    const bool     is_ref    = (raw_id & RKV_REF_FLAG) != 0;
+
+    const __half * rk = ref_k + (size_t(head_slot) * max_refs + ref_idx) * head_dim;
+    const __half * rv = ref_v + (size_t(head_slot) * max_refs + ref_idx) * head_dim;
+    __half * ko = scratch_k + sc_off;
+    __half * vo = scratch_v + sc_off;
+
+    if (is_ref) {
+        if ((head_dim & 7u) == 0u) {
+            const uint32_t n_vec = head_dim >> 3u;
+            const uint4 * rkv = reinterpret_cast<const uint4 *>(rk);
+            const uint4 * rvv = reinterpret_cast<const uint4 *>(rv);
+            uint4 * kov = reinterpret_cast<uint4 *>(ko);
+            uint4 * vov = reinterpret_cast<uint4 *>(vo);
+            for (uint32_t i = lane; i < n_vec; i += 32u) {
+                kov[i] = rkv[i];
+                vov[i] = rvv[i];
+            }
+        } else {
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                ko[d] = rk[d];
+                vo[d] = rv[d];
+            }
+        }
+        return;
+    }
+
+    const uint32_t n_groups = head_dim / group_size;
+    const uint8_t * res_k_row = res_k + (size_t(head_slot) * max_tokens + tok_idx) * bytes_per_res_row;
+    const uint8_t * res_v_row = res_v + (size_t(head_slot) * max_tokens + tok_idx) * bytes_per_res_row;
+    const __half2 * meta_k  = reinterpret_cast<const __half2 *>(res_k_row);
+    const __half2 * meta_v  = reinterpret_cast<const __half2 *>(res_v_row);
+    const uint8_t * codes_k = res_k_row + n_groups * sizeof(__half2);
+    const uint8_t * codes_v = res_v_row + n_groups * sizeof(__half2);
+    const uint32_t code_bytes_per_group = (group_size * bits) / 8u;
+
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const float2 mk = __half22float2(meta_k[g]);
+        const float2 mv = __half22float2(meta_v[g]);
+        const uint8_t * ck = codes_k + g * code_bytes_per_group;
+        const uint8_t * cv = codes_v + g * code_bytes_per_group;
+
+        uint32_t qk, qv;
+        if (bits == 2) {
+            qk = (ck[lane >> 2u] >> ((lane & 3u) * 2u)) & 0x3u;
+            qv = (cv[lane >> 2u] >> ((lane & 3u) * 2u)) & 0x3u;
+        } else {
+            qk = (ck[lane >> 1u] >> ((lane & 1u) * 4u)) & 0xFu;
+            qv = (cv[lane >> 1u] >> ((lane & 1u) * 4u)) & 0xFu;
+        }
+
+        const uint32_t d = g * group_size + lane;
+        ko[d] = __float2half(__half2float(rk[d]) + (mk.x + float(qk) * mk.y));
+        vo[d] = __float2half(__half2float(rv[d]) + (mv.x + float(qv) * mv.y));
+    }
+}
+
+extern "C" {
+
+int residual_kv_hip_prepare_layer(
+        const uint16_t * ref_k,
+        const uint16_t * ref_v,
+        const uint8_t  * res_k,
+        const uint8_t  * res_v,
+        const uint16_t * ref_ids,
+        uint16_t       * scratch_k,
+        uint16_t       * scratch_v,
+        uint16_t       * win_k,
+        uint16_t       * win_v,
+        uint32_t head_slot_base,
+        uint32_t n_heads,
+        uint32_t head_dim,
+        uint32_t max_tokens,
+        uint32_t max_refs,
+        uint32_t win_alloc,
+        uint32_t compressed_end,
+        uint32_t pending_start,
+        uint32_t total_end,
+        uint32_t bits,
+        uint32_t group_size,
+        uint32_t bytes_per_res_row,
+        void * stream) {
+    if (total_end == 0 || n_heads == 0) {
+        return 0;
+    }
+    constexpr uint32_t warps_per_block = 4u;
+    const dim3 block(warps_per_block * 32u, 1, 1);
+    const dim3 grid((total_end + warps_per_block - 1u) / warps_per_block, n_heads, 1);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+            residual_kv_prepare_layer_kernel,
+            grid, block, 0, s,
+            reinterpret_cast<const __half *>(ref_k),
+            reinterpret_cast<const __half *>(ref_v),
+            res_k,
+            res_v,
+            ref_ids,
+            reinterpret_cast<__half *>(scratch_k),
+            reinterpret_cast<__half *>(scratch_v),
+            reinterpret_cast<__half *>(win_k),
+            reinterpret_cast<__half *>(win_v),
+            head_slot_base,
+            n_heads,
+            head_dim,
+            max_tokens,
+            max_refs,
+            win_alloc,
+            compressed_end,
+            pending_start,
+            total_end,
+            bits,
+            group_size,
+            bytes_per_res_row);
+    return (int) hipGetLastError();
+}
+
+} // extern "C"
 
 extern "C" {
 

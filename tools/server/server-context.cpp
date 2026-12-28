@@ -2227,7 +2227,7 @@ private:
         return h;
     }
 
-    llama_narmer_orbital * narmer_get_orbital(server_slot & slot, llama_memory_t mem) {
+    llama_narmer_orbital * narmer_get_orbital(server_slot & slot, llama_memory_t mem, llama_context * ctx, bool tier1_active) {
         if (slot.narmer_orbital) {
             return slot.narmer_orbital.get();
         }
@@ -2235,7 +2235,7 @@ private:
             return nullptr;
         }
         slot.narmer_orbital_tried = true;
-        const auto cfg = llama_narmer_orbital_config::from_env(true);
+        const auto cfg = llama_narmer_orbital_config::from_env(tier1_active);
         if (!cfg.enabled) {
             return nullptr;
         }
@@ -2244,7 +2244,36 @@ private:
         float freq_base = 0.0f, freq_scale = 1.0f;
         if (!llama_memory_narmer_info(mem, &layers, &kv_heads, &head_dim, &rotary_dim, &rope_layout,
                 &freq_base, &freq_scale, &gist_cap, &recalled_cap, &bridge_cap, &window_cap, &anchor_cap)) {
-            return nullptr;
+            if (tier1_active || !ctx) {
+                return nullptr;
+            }
+            const llama_model * model = llama_get_model(ctx);
+            if (!model) {
+                return nullptr;
+            }
+            const int32_t n_layer     = llama_model_n_layer(model);
+            const int32_t n_layer_swa = llama_model_n_layer_swa(model);
+            const int32_t n_head      = std::max<int32_t>(1, llama_model_n_head(model));
+            const int32_t n_kv        = std::max<int32_t>(1, llama_model_n_head_kv(model));
+            const int32_t n_embd      = llama_model_n_embd(model);
+            int32_t hd = std::max<int32_t>(1, n_embd / n_head);
+            if ((hd & (hd - 1)) != 0) {
+                hd = 128; // e.g. models with explicit head_dim != n_embd / n_head (Muse-Glimmer)
+            }
+            layers       = static_cast<uint32_t>(std::max<int32_t>(1, n_layer > n_layer_swa ? n_layer - n_layer_swa : n_layer));
+            kv_heads     = static_cast<uint32_t>(n_kv);
+            head_dim     = static_cast<uint32_t>(hd);
+            rotary_dim   = head_dim;
+            rope_layout  = 0;
+            freq_base    = 500000.0f;
+            freq_scale   = 1.0f;
+            anchor_cap   = 256;
+            gist_cap     = 512;
+            recalled_cap = cfg.recalled_cap;
+            bridge_cap   = 128;
+            window_cap   = 2048;
+            SLT_INF(slot, "narmer tier-2: running decoupled from tier-1 (layers=%u, kv_heads=%u, hd=%u, recalled_cap=%u)\n",
+                    layers, kv_heads, head_dim, recalled_cap);
         }
         auto orb = std::make_unique<llama_narmer_orbital>(cfg);
         if (!orb->init(layers, kv_heads, head_dim, rotary_dim, rope_layout, freq_base, freq_scale,
@@ -2256,7 +2285,7 @@ private:
     }
 
     // Anchor system prompt + first user goal, commit new messages to narmer-ffi Tier-2 orbital memory,
-    // and queue recalled tokens for the dedicated [recalled] KV band.
+    // and queue recalled tokens for the dedicated [recalled] KV band when Tier-1 is active.
     // Called after slot.mem.seq_rm() so any prefix divergence reset has already updated narmer state.
     void narmer_prepare_task(server_slot & slot, const server_task & task, llama_context * ctx) {
         if (task.tokens.n_media() != 0 || task.type != SERVER_TASK_TYPE_COMPLETION) {
@@ -2264,7 +2293,8 @@ private:
         }
         llama_memory_t mem = llama_get_memory(ctx);
         uint32_t frame_cap = llama_memory_narmer_frame_cap(mem);
-        if (frame_cap == 0) {
+        const bool tier1_active = (frame_cap > 0);
+        if (!tier1_active && !llama_narmer_orbital_config::from_env(false).enabled) {
             return;
         }
 
@@ -2290,13 +2320,13 @@ private:
                     last_user_end   = e;
                 }
             }
-            if (first_user_end > 0) {
+            if (tier1_active && first_user_end > 0) {
                 llama_memory_set_narmer_anchor(mem, static_cast<uint32_t>(first_user_end));
                 frame_cap = llama_memory_narmer_frame_cap(mem);
             }
         }
-        const uint32_t anchor_cap = llama_memory_narmer_anchor_cap(mem);
-        llama_narmer_orbital * orb = narmer_get_orbital(slot, mem);
+        const uint32_t anchor_cap = tier1_active ? llama_memory_narmer_anchor_cap(mem) : 256u;
+        llama_narmer_orbital * orb = narmer_get_orbital(slot, mem, ctx, tier1_active);
         if (!orb || !orb->ready()) {
             return;
         }
@@ -2533,6 +2563,9 @@ private:
                 append_block(goal_pin_toks, "[Latest user request]", last_evicted_text, goal_rem);
             }
 
+            if (!tier1_active) {
+                return;
+            }
             const size_t pinned_total = tool_pin_toks.size() + goal_pin_toks.size();
             if (pinned_total > 0) {
                 llama_tokens combined;
@@ -2555,7 +2588,7 @@ private:
                 queue_recalled(recalled, "chat");
             }
         } else {
-            if (n_all <= frame_cap || recall_cap == 0) {
+            if (!tier1_active || n_all <= frame_cap || recall_cap == 0) {
                 return;
             }
             orb->reset();

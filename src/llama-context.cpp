@@ -2151,6 +2151,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         ggml_backend_sched_reset(sched.get());
         if (!cparams.cb_eval && memory && memory->residual_kv_is_compact()) {
+            void * rkv_stream = nullptr;
+            for (const auto & b : backends) {
+                if (void * s = ggml_backend_get_stream(b.get())) {
+                    rkv_stream = s;
+                    break;
+                }
+            }
+            rkv_cb_ctx.mem    = memory.get();
+            rkv_cb_ctx.stream = rkv_stream;
             auto rkv_eval_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
                 if (!t || t->op != GGML_OP_SET_ROWS || !t->src[2]) {
                     return !ask;
@@ -2158,17 +2167,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 if (std::strncmp(t->src[2]->name, "cache_v_l", 9) != 0) {
                     return !ask;
                 }
-                auto * mem = static_cast<llama_memory_i *>(user_data);
+                auto * ctx_cb = static_cast<rkv_cb_ctx_t *>(user_data);
                 const int32_t il = std::atoi(t->src[2]->name + 9);
-                if (!mem->residual_kv_has_layer(il)) {
+                if (!ctx_cb->mem->residual_kv_has_layer(il)) {
                     return !ask;
                 }
                 if (ask) {
                     return true;
                 }
-                return mem->residual_kv_on_layer_written(il);
+                return ctx_cb->mem->residual_kv_on_layer_written(il, ctx_cb->stream);
             };
-            ggml_backend_sched_set_eval_callback(sched.get(), rkv_eval_cb, memory.get());
+            if (rkv_stream != nullptr) {
+                ggml_backend_sched_set_eval_callback_async(sched.get(), rkv_eval_cb, &rkv_cb_ctx);
+            } else {
+                ggml_backend_sched_set_eval_callback(sched.get(), rkv_eval_cb, &rkv_cb_ctx);
+            }
         } else {
             ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         }

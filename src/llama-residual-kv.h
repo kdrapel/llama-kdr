@@ -132,4 +132,9 @@ private:
     uint16_t * d_ref_ids    = nullptr;
     std::vector<uint16_t *> d_win_k;
     std::vector<uint16_t *> d_win_v;
+    uint8_t  * d_tmp_flags = nullptr;
+    uint16_t * d_tmp_slots = nullptr;
+    uint32_t   d_tmp_cap   = 0;
+
+    bool ensure_tmp_buffers(uint32_t n_cells);
 };

@@ -431,6 +431,11 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    struct rkv_cb_ctx_t {
+        llama_memory_i * mem    = nullptr;
+        void           * stream = nullptr;
+    } rkv_cb_ctx;
+
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
 

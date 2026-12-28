@@ -144,7 +144,7 @@ struct llama_memory_i {
 
     virtual bool     residual_kv_is_compact() const { return false; }
     virtual bool     residual_kv_has_layer(int32_t /* il */) const { return false; }
-    virtual bool     residual_kv_on_layer_written(int32_t /* il */) { return false; }
+    virtual bool     residual_kv_on_layer_written(int32_t /* il */, void * /* stream */ = nullptr) { return false; }
 
     //
     // ops

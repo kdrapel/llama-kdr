@@ -486,7 +486,7 @@ bool llama_kv_cache::residual_kv_has_layer(int32_t il) const {
     return residual_kv && residual_kv->is_compact() && map_layer_ids.find(il) != map_layer_ids.end();
 }
 
-bool llama_kv_cache::residual_kv_on_layer_written(int32_t il) {
+bool llama_kv_cache::residual_kv_on_layer_written(int32_t il, void * stream) {
     if (!residual_kv || !residual_kv->is_compact() || layers.empty()) {
         return false;
     }
@@ -498,7 +498,8 @@ bool llama_kv_cache::residual_kv_on_layer_written(int32_t il) {
     return residual_kv->on_layer_kv_written(
             ikv,
             static_cast<uint16_t *>(layers[0].k->data),
-            static_cast<uint16_t *>(layers[0].v->data));
+            static_cast<uint16_t *>(layers[0].v->data),
+            stream);
 }
 
 bool llama_kv_cache::residual_kv_roundtrip(uint32_t cell_start, uint32_t n_cells) {

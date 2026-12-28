@@ -404,8 +404,8 @@ bool llama_kv_cache_iswa::residual_kv_has_layer(int32_t il) const {
     return kv_base->residual_kv_has_layer(il);
 }
 
-bool llama_kv_cache_iswa::residual_kv_on_layer_written(int32_t il) {
-    return kv_base->residual_kv_on_layer_written(il);
+bool llama_kv_cache_iswa::residual_kv_on_layer_written(int32_t il, void * stream) {
+    return kv_base->residual_kv_on_layer_written(il, stream);
 }
 
 void llama_kv_cache_iswa::narmer_clear_swa_positions(int32_t pos_start, int32_t pos_end) {

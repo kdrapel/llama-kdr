@@ -284,7 +284,7 @@ public:
     llama_residual_kv_store * get_residual_kv() const;
     bool residual_kv_is_compact() const override;
     bool residual_kv_has_layer(int32_t il) const override;
-    bool residual_kv_on_layer_written(int32_t il) override;
+    bool residual_kv_on_layer_written(int32_t il, void * stream = nullptr) override;
     bool residual_kv_roundtrip(uint32_t cell_start, uint32_t n_cells);
     bool narmer_compact_if_needed(uint32_t needed_tokens, bool reserve_recall = false);
     void narmer_clear_recalled() override;

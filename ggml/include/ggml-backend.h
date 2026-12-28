@@ -400,6 +400,12 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // Same as ggml_backend_sched_set_eval_callback, but without forcing a backend synchronize before invoking the callback
+    GGML_API void                 ggml_backend_sched_set_eval_callback_async(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+
+    // Return the backend's underlying compute stream handle (or NULL if unsupported)
+    GGML_API void *               ggml_backend_get_stream(ggml_backend_t backend);
+
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 

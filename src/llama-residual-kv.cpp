@@ -17,6 +17,16 @@ int  residual_kv_hip_memcpy_h2d(void * dst, const void * src, size_t bytes);
 int  residual_kv_hip_memcpy_d2h(void * dst, const void * src, size_t bytes);
 int  residual_kv_hip_memcpy_d2d(void * dst, const void * src, size_t bytes, void * stream);
 int  residual_kv_hip_sync();
+int  residual_kv_hip_prepare_layer(
+        const uint16_t * ref_k, const uint16_t * ref_v,
+        const uint8_t * res_k, const uint8_t * res_v, const uint16_t * ref_ids,
+        uint16_t * scratch_k, uint16_t * scratch_v,
+        uint16_t * win_k, uint16_t * win_v,
+        uint32_t head_slot_base, uint32_t n_heads, uint32_t head_dim,
+        uint32_t max_tokens, uint32_t max_refs, uint32_t win_alloc,
+        uint32_t compressed_end, uint32_t pending_start, uint32_t total_end,
+        uint32_t bits, uint32_t group_size, uint32_t bytes_per_res_row,
+        void * stream);
 int  residual_kv_hip_compress_strided(
         const uint16_t * k_in, const uint16_t * v_in,
         uint16_t * ref_k, uint16_t * ref_v, float * ref_k_norm,
@@ -196,6 +206,34 @@ llama_residual_kv_store::~llama_residual_kv_store() {
     for (auto * p : d_win_v) {
         residual_kv_hip_free(p);
     }
+    residual_kv_hip_free(d_tmp_flags);
+    residual_kv_hip_free(d_tmp_slots);
+#endif
+}
+
+bool llama_residual_kv_store::ensure_tmp_buffers(uint32_t n_cells) {
+#if defined(LLAMA_USE_RESIDUAL_KV)
+    if (d_tmp_cap >= n_cells) {
+        return true;
+    }
+    residual_kv_hip_free(d_tmp_flags);
+    residual_kv_hip_free(d_tmp_slots);
+    d_tmp_flags = nullptr;
+    d_tmp_slots = nullptr;
+    d_tmp_cap   = 0;
+    if (residual_kv_hip_alloc((void **) &d_tmp_flags, n_cells) != 0 ||
+        residual_kv_hip_alloc((void **) &d_tmp_slots, n_cells * sizeof(uint16_t)) != 0) {
+        residual_kv_hip_free(d_tmp_flags);
+        residual_kv_hip_free(d_tmp_slots);
+        d_tmp_flags = nullptr;
+        d_tmp_slots = nullptr;
+        return false;
+    }
+    d_tmp_cap = n_cells;
+    return true;
+#else
+    (void) n_cells;
+    return false;
 #endif
 }
 
@@ -228,59 +266,24 @@ bool llama_residual_kv_store::on_layer_kv_written(
         return false;
     }
 
-    const size_t row_elems = size_t(n_kv_heads) * head_dim;
-    const size_t row_bytes = row_elems * sizeof(uint16_t);
-    uint16_t * wk = d_win_k[layer_idx];
-    uint16_t * wv = d_win_v[layer_idx];
-
-    // 1. Save newly written cells [pending_start, pending_start + pending_n) into window ring.
-    if (pending_n > 0) {
-        uint32_t rem = pending_n;
-        uint32_t pos = pending_start;
-        while (rem > 0) {
-            const uint32_t slot  = pos % win_alloc;
-            const uint32_t chunk = std::min(rem, win_alloc - slot);
-            const size_t bytes   = size_t(chunk) * row_bytes;
-            residual_kv_hip_memcpy_d2d(wk + size_t(slot) * row_elems, d_scratch_k + size_t(pos) * row_elems, bytes, stream);
-            residual_kv_hip_memcpy_d2d(wv + size_t(slot) * row_elems, d_scratch_v + size_t(pos) * row_elems, bytes, stream);
-            pos += chunk;
-            rem -= chunk;
-        }
+    const uint32_t total_end = pending_start + pending_n;
+    if (total_end == 0) {
+        return true;
+    }
+    const int rc = residual_kv_hip_prepare_layer(
+            d_ref_k, d_ref_v, d_res_k, d_res_v, d_ref_ids,
+            d_scratch_k, d_scratch_v,
+            d_win_k[layer_idx], d_win_v[layer_idx],
+            layer_idx * n_kv_heads, n_kv_heads, head_dim,
+            max_tokens, max_refs, win_alloc,
+            compressed_end, pending_start, total_end,
+            cfg.bits, cfg.group_size, bytes_per_res_row, stream);
+    if (rc != 0) {
+        LLAMA_LOG_ERROR("%s: prepare_layer failed at layer %u (rc=%d)\n", __func__, layer_idx, rc);
+        return false;
     }
 
-    // 2. Restore older uncompressed window cells [compressed_end, pending_start) into shared scratch.
-    if (pending_start > compressed_end) {
-        uint32_t rem = pending_start - compressed_end;
-        uint32_t pos = compressed_end;
-        while (rem > 0) {
-            const uint32_t slot  = pos % win_alloc;
-            const uint32_t chunk = std::min(rem, win_alloc - slot);
-            const size_t bytes   = size_t(chunk) * row_bytes;
-            residual_kv_hip_memcpy_d2d(d_scratch_k + size_t(pos) * row_elems, wk + size_t(slot) * row_elems, bytes, stream);
-            residual_kv_hip_memcpy_d2d(d_scratch_v + size_t(pos) * row_elems, wv + size_t(slot) * row_elems, bytes, stream);
-            pos += chunk;
-            rem -= chunk;
-        }
-    }
-
-    // 3. Reconstruct compressed history [0, compressed_end) into shared scratch for flash_attn_ext.
-    if (compressed_end > 0) {
-        const uint32_t tok_stride  = n_kv_heads * head_dim;
-        const uint32_t head_stride = head_dim;
-        const int rc = residual_kv_hip_reconstruct_strided(
-                d_ref_k, d_ref_v, d_res_k, d_res_v, d_ref_ids,
-                d_scratch_k, d_scratch_v,
-                layer_idx * n_kv_heads, n_kv_heads, head_dim,
-                head_stride, tok_stride,
-                max_tokens, max_refs, 0, compressed_end,
-                cfg.bits, cfg.group_size, bytes_per_res_row, stream);
-        if (rc != 0) {
-            LLAMA_LOG_ERROR("%s: reconstruct failed at layer %u (rc=%d)\n", __func__, layer_idx, rc);
-            return false;
-        }
-    }
-
-    // Ensure D2D window copies and reconstruction on stream 0 finish before flash_attn_ext on ggml's stream.
+    // Ensure fused kernel on stream 0 finishes before flash_attn_ext on ggml's stream.
     if (stream == nullptr) {
         residual_kv_hip_sync();
     }
@@ -329,16 +332,11 @@ bool llama_residual_kv_store::compress_from_window(uint32_t target_end, void * s
             }
         }
 
-        uint8_t  * d_flags = nullptr;
-        uint16_t * d_slots = nullptr;
-        if (residual_kv_hip_alloc((void **) &d_flags, n_cells) != 0 ||
-            residual_kv_hip_alloc((void **) &d_slots, n_cells * sizeof(uint16_t)) != 0) {
-            residual_kv_hip_free(d_flags);
-            residual_kv_hip_free(d_slots);
+        if (!ensure_tmp_buffers(n_cells)) {
             return false;
         }
-        residual_kv_hip_memcpy_h2d(d_flags, h_flags.data(), n_cells);
-        residual_kv_hip_memcpy_h2d(d_slots, h_slots.data(), n_cells * sizeof(uint16_t));
+        residual_kv_hip_memcpy_h2d(d_tmp_flags, h_flags.data(), n_cells);
+        residual_kv_hip_memcpy_h2d(d_tmp_slots, h_slots.data(), n_cells * sizeof(uint16_t));
 
         const uint32_t tok_stride  = n_kv_heads * head_dim;
         const uint32_t head_stride = head_dim;
@@ -349,7 +347,7 @@ bool llama_residual_kv_store::compress_from_window(uint32_t target_end, void * s
                     d_win_k[il] + slot_offset, d_win_v[il] + slot_offset,
                     d_ref_k, d_ref_v, d_ref_k_norm,
                     d_res_k, d_res_v, d_ref_ids,
-                    d_flags, d_slots,
+                    d_tmp_flags, d_tmp_slots,
                     il * n_kv_heads, n_kv_heads, head_dim,
                     head_stride, tok_stride,
                     max_tokens, max_refs, cur, n_cells, base_refs,
@@ -360,8 +358,6 @@ bool llama_residual_kv_store::compress_from_window(uint32_t target_end, void * s
         }
 
         residual_kv_hip_sync();
-        residual_kv_hip_free(d_flags);
-        residual_kv_hip_free(d_slots);
 
         if (rc != 0) {
             LLAMA_LOG_ERROR("%s: HIP compress failed at [%u, %u) rc=%d\n", __func__, cur, cur + n_cells, rc);

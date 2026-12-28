@@ -102,7 +102,7 @@ public:
 
     bool     residual_kv_is_compact() const override;
     bool     residual_kv_has_layer(int32_t il) const override;
-    bool     residual_kv_on_layer_written(int32_t il) override;
+    bool     residual_kv_on_layer_written(int32_t il, void * stream = nullptr) override;
 
 private:
     const bool unified;

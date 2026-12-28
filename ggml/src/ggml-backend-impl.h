@@ -172,6 +172,9 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) return the underlying compute stream handle
+        void *                    (*get_stream)        (ggml_backend_t backend);
     };
 
     struct ggml_backend {
