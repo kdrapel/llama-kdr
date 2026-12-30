@@ -534,13 +534,14 @@ void ggml_cuda_op_fitq_hadamard(ggml_backend_cuda_context & ctx, ggml_tensor * d
         n, block_size, mode, inv_sqrt_b);
 }
 
-template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int BM, int OT_PER_BLOCK>
-static __global__ void fitq_mul_mat_v4_kernel(
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int N_GRPS, int K_WARPS, int OT_PER_WARP, int BM, bool FUSE_HAD128>
+static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARPS <= 16) ? 2 : 1) fitq_mul_mat_v4_small_m_kernel(
         const uint32_t * __restrict__ streams,
         const float    * __restrict__ s_row,
         const int8_t   * __restrict__ a8,
         const float    * __restrict__ scale_x,
         const int32_t  * __restrict__ sum_a,
+        const uint32_t * __restrict__ out_signs,
         float          * __restrict__ dst,
         int64_t          ntN,
         int64_t          ntK,
@@ -549,28 +550,29 @@ static __global__ void fitq_mul_mat_v4_kernel(
         int64_t          a_stride,
         int64_t          M,
         float            centre,
-        float            unit) {
+        float            unit,
+        float            inv_sqrt_128) {
     const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
     const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
 
     constexpr int B  = 64 * KS_C;
     constexpr int WC = B / 32;
     constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+    constexpr int OT_PER_BLOCK = N_GRPS * OT_PER_WARP;
 
     const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
 
-    __shared__ uint4    w_s4[8][12];
-    uint32_t (*w_s)[48] = reinterpret_cast<uint32_t (*)[48]>(w_s4);
-
     const int64_t ot0 = (int64_t) blockIdx.x * OT_PER_BLOCK;
     const int64_t m0  = (int64_t) blockIdx.y * BM;
-    const int warp_id = threadIdx.x >> 5; // 0..7
-    const int lane    = threadIdx.x & 31; // 0..31
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int grp     = (N_GRPS > 1) ? (warp_id / K_WARPS) : 0;
+    const int kw      = (N_GRPS > 1) ? (warp_id % K_WARPS) : warp_id;
 
-    const int t0   = lane;          // 0..31
-    const int t1   = lane + 32;     // 32..63
-    const int row0 = lane >> 2;     // 0..7
-    const int row1 = row0 + 8;      // 8..15
+    const int t0   = lane;
+    const int t1   = lane + 32;
+    const int row0 = lane >> 2;
+    const int row1 = row0 + 8;
     const int col  = (lane & 3) * 4;
 
     int start_bit0 = (t0 + 1) * KS_C - L_BITS;
@@ -588,9 +590,10 @@ static __global__ void fitq_mul_mat_v4_kernel(
     const uint32_t k0 = K0[ph];
     const uint32_t k1 = K1[ph];
 
-    auto decode_step = [&](const uint32_t * w_tile, int t, int wi, int wi_next, int rsh) -> uint32_t {
-        const uint32_t hi32 = w_tile[wi];
-        const uint32_t lo32 = w_tile[wi_next];
+    auto decode_step = [&](auto is_t1_tag, uint32_t w_lo, uint32_t w_hi, int t, int wi, int wi_next, int rsh) -> uint32_t {
+        constexpr bool IS_T1 = decltype(is_t1_tag)::value;
+        const uint32_t hi32 = ggml_cuda_shfl(w_lo, wi, 32);
+        const uint32_t lo32 = ggml_cuda_shfl(w_lo, wi_next, 32);
         const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
         uint32_t st = (uint32_t)(pair >> rsh);
         if constexpr (L_BITS < 32) {
@@ -607,9 +610,49 @@ static __global__ void fitq_mul_mat_v4_kernel(
             cw += (Bw & 0x0F0F0F0Fu) + ((Bw >> 4) & 0x0F0F0F0Fu);
         }
 
+        auto shfl_w = [&](int idx) -> uint32_t {
+            if constexpr (W_WORDS <= 32) {
+                return ggml_cuda_shfl(w_lo, idx, 32);
+            } else {
+                const uint32_t a = ggml_cuda_shfl(w_lo, idx & 31, 32);
+                const uint32_t b = ggml_cuda_shfl(w_hi, idx & 31, 32);
+                return (idx < 32) ? a : b;
+            }
+        };
+
         uint32_t fw_t = 0u;
-        if constexpr (F_BITS > 0) {
-            fw_t = fitq_extract_fine_step(w_tile + WC, F_BITS, t);
+        if constexpr (F_BITS == 1) {
+            fw_t = (shfl_w(WC + (t >> 3)) >> (t & 7)) & 0x01010101u;
+        } else if constexpr (F_BITS == 2) {
+            if constexpr (!IS_T1 && WC + 7 < 32) {
+                fw_t = (ggml_cuda_shfl(w_lo, WC + (t >> 2), 32) >> (2 * (t & 3))) & 0x03030303u;
+            } else {
+                fw_t = (shfl_w(WC + (t >> 2)) >> (2 * (t & 3))) & 0x03030303u;
+            }
+        } else if constexpr (F_BITS == 3) {
+            const int g = t >> 3;
+            const int s = t & 7;
+            const uint32_t u0 = shfl_w(WC + 3 * g + 0);
+            const uint32_t u1 = shfl_w(WC + 3 * g + 1);
+            const uint32_t u2 = shfl_w(WC + 3 * g + 2);
+            switch (s) {
+                case 0: fw_t = u0 & 0x07070707u; break;
+                case 1: fw_t = (u0 >> 3) & 0x07070707u; break;
+                case 2: fw_t = u1 & 0x07070707u; break;
+                case 3: fw_t = (u1 >> 3) & 0x07070707u; break;
+                case 4: fw_t = u2 & 0x07070707u; break;
+                case 5: fw_t = (u2 >> 3) & 0x07070707u; break;
+                case 6: fw_t = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u); break;
+                default: fw_t = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u); break;
+            }
+        } else if constexpr (F_BITS == 4) {
+            if constexpr (WC == 16 && !IS_T1) {
+                fw_t = (ggml_cuda_shfl(w_lo, 16 + (t >> 1), 32) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+            } else if constexpr (WC == 16 && IS_T1) {
+                fw_t = (ggml_cuda_shfl(w_hi, (t >> 1) - 16, 32) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+            } else {
+                fw_t = (shfl_w(WC + (t >> 1)) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+            }
         }
 
         uint32_t q_packed = (uint32_t) SC * cw + (uint32_t) DELTA * fw_t;
@@ -619,80 +662,130 @@ static __global__ void fitq_mul_mat_v4_kernel(
         return q_packed;
     };
 
-    int32_t acc0[OT_PER_BLOCK][BM];
-    int32_t acc1[OT_PER_BLOCK][BM];
-    for (int oi = 0; oi < OT_PER_BLOCK; ++oi) {
+    int32_t acc0[OT_PER_WARP][BM];
+    int32_t acc1[OT_PER_WARP][BM];
+    #pragma unroll
+    for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+        #pragma unroll
         for (int b = 0; b < BM; ++b) {
             acc0[oi][b] = 0;
             acc1[oi][b] = 0;
         }
     }
 
-    for (int64_t it = warp_id; it < ntK; it += 8) {
-        uint32_t q0[OT_PER_BLOCK];
-        uint32_t q1[OT_PER_BLOCK];
+    const int64_t ot_grp = ot0 + grp * OT_PER_WARP;
+    const uint32_t * tile_w = streams + ((int64_t) kw * ntN + ot_grp) * W_WORDS;
+    const int64_t tile_stride = (int64_t) K_WARPS * ntN * W_WORDS;
+    const int8_t * a8_base = a8 + m0 * a_stride + (int64_t) kw * 16 + col;
 
-        for (int oi = 0; oi < OT_PER_BLOCK; ++oi) {
-            const uint32_t * tile_w = streams + (it * ntN + ot0 + oi) * W_WORDS;
-            if constexpr (W_WORDS % 4 == 0) {
-                if (lane < W_WORDS / 4) {
-                    w_s4[warp_id][lane] = ((const uint4 *) tile_w)[lane];
-                }
-            } else {
-                if (lane < W_WORDS) {
-                    w_s[warp_id][lane] = tile_w[lane];
-                }
-                if (W_WORDS > 32 && lane + 32 < W_WORDS) {
-                    w_s[warp_id][lane + 32] = tile_w[lane + 32];
-                }
-            }
-            __syncwarp();
-            q0[oi] = decode_step(w_s[warp_id], t0, wi0, wi0_next, rsh0);
-            q1[oi] = decode_step(w_s[warp_id], t1, wi1, wi1_next, rsh1);
-            __syncwarp();
+    int32_t a_off[BM];
+    #pragma unroll
+    for (int b = 0; b < BM; ++b) {
+        const int64_t m = (m0 + b < M) ? (m0 + b) : (M - 1);
+        a_off[b] = (int32_t)((m - m0) * a_stride);
+    }
+
+    for (int64_t it = kw; it < ntK; it += K_WARPS, tile_w += tile_stride, a8_base += K_WARPS * 16) {
+        uint32_t w_lo[OT_PER_WARP];
+        uint32_t w_hi[OT_PER_WARP];
+        #pragma unroll
+        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+            const uint32_t * tw = tile_w + oi * W_WORDS;
+            w_lo[oi] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+            w_hi[oi] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
         }
-
-        const int64_t k_off = it * 16 + col;
+        uint32_t q0[OT_PER_WARP];
+        uint32_t q1[OT_PER_WARP];
+        #pragma unroll
+        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+            q0[oi] = decode_step(std::false_type{}, w_lo[oi], w_hi[oi], t0, wi0, wi0_next, rsh0);
+            q1[oi] = decode_step(std::true_type{},  w_lo[oi], w_hi[oi], t1, wi1, wi1_next, rsh1);
+        }
+        #pragma unroll
         for (int b = 0; b < BM; ++b) {
-            if (m0 + b < M) {
-                const int32_t a_packed = *(const int32_t *)(a8 + (m0 + b) * a_stride + k_off);
-                for (int oi = 0; oi < OT_PER_BLOCK; ++oi) {
-                    acc0[oi][b] = ggml_cuda_dp4a((int32_t) q0[oi], a_packed, acc0[oi][b]);
-                    acc1[oi][b] = ggml_cuda_dp4a((int32_t) q1[oi], a_packed, acc1[oi][b]);
-                }
+            const int32_t a_packed = *(const int32_t *)(a8_base + a_off[b]);
+            #pragma unroll
+            for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+                acc0[oi][b] = ggml_cuda_dp4a((int32_t) q0[oi], a_packed, acc0[oi][b]);
+                acc1[oi][b] = ggml_cuda_dp4a((int32_t) q1[oi], a_packed, acc1[oi][b]);
             }
         }
     }
 
-    __shared__ int32_t red[16][8];
-    for (int oi = 0; oi < OT_PER_BLOCK; ++oi) {
-        const int64_t ot = ot0 + oi;
+    __shared__ int32_t red[BM][OT_PER_BLOCK * 16][K_WARPS + 1];
+
+    #pragma unroll
+    for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+        const int base_r = (grp * OT_PER_WARP + oi) * 16;
+        #pragma unroll
         for (int b = 0; b < BM; ++b) {
+            int32_t v0 = acc0[oi][b];
+            int32_t v1 = acc1[oi][b];
+            v0 += ggml_cuda_shfl_xor(v0, 1);
+            v0 += ggml_cuda_shfl_xor(v0, 2);
+            v1 += ggml_cuda_shfl_xor(v1, 1);
+            v1 += ggml_cuda_shfl_xor(v1, 2);
+            if ((lane & 3) == 0) {
+                red[b][base_r + row0][kw] = v0;
+                red[b][base_r + row1][kw] = v1;
+            }
+        }
+    }
+    __syncthreads();
+
+    if constexpr (FUSE_HAD128) {
+        if (warp_id < BM) {
+            const int64_t m = m0 + warp_id;
+            if (m < M) {
+                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                const float   c_sub = centre_adj * (float) sa_m;
+                const float   sc_u  = sc_m * unit * inv_sqrt_128;
+
+                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                const int r0 = lane * 4;
+                #pragma unroll
+                for (int i = 0; i < K_WARPS; ++i) {
+                    s0 += red[warp_id][r0 + 0][i];
+                    s1 += red[warp_id][r0 + 1][i];
+                    s2 += red[warp_id][r0 + 2][i];
+                    s3 += red[warp_id][r0 + 3][i];
+                }
+                const int64_t g0 = ot0 * 16;
+                const float4 sr4 = ((const float4 *)(s_row + g0))[lane];
+                float4 v = make_float4(
+                    ((float) s0 - c_sub) * sc_u * sr4.x,
+                    ((float) s1 - c_sub) * sc_u * sr4.y,
+                    ((float) s2 - c_sub) * sc_u * sr4.z,
+                    ((float) s3 - c_sub) * sc_u * sr4.w);
+                v = fitq_hadamard_128_warp(v, lane, 1.0f);
+                const uint32_t sb4 = (out_signs[(g0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu;
+                if (sb4 & 1u) v.x = -v.x;
+                if (sb4 & 2u) v.y = -v.y;
+                if (sb4 & 4u) v.z = -v.z;
+                if (sb4 & 8u) v.w = -v.w;
+                ((float4 *)(dst + m * N + g0))[lane] = v;
+            }
+        }
+    } else {
+        constexpr int TOTAL_OUT = BM * OT_PER_BLOCK * 16;
+        constexpr int ROWS_PER_BLK = OT_PER_BLOCK * 16;
+        for (int idx = threadIdx.x; idx < TOTAL_OUT; idx += blockDim.x) {
+            const int b = idx / ROWS_PER_BLK;
+            const int r = idx % ROWS_PER_BLK;
             const int64_t m = m0 + b;
             if (m < M) {
-                int32_t v0 = acc0[oi][b];
-                int32_t v1 = acc1[oi][b];
-                v0 += ggml_cuda_shfl_xor(v0, 1);
-                v0 += ggml_cuda_shfl_xor(v0, 2);
-                v1 += ggml_cuda_shfl_xor(v1, 1);
-                v1 += ggml_cuda_shfl_xor(v1, 2);
-                if ((lane & 3) == 0) {
-                    red[row0][warp_id] = v0;
-                    red[row1][warp_id] = v1;
+                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                const float   c_sub = centre_adj * (float) sa_m;
+                const float   sc_u  = sc_m * unit;
+                int32_t sum = 0;
+                #pragma unroll
+                for (int i = 0; i < K_WARPS; ++i) {
+                    sum += red[b][r][i];
                 }
-                __syncthreads();
-                if (threadIdx.x < 16) {
-                    const int r = threadIdx.x;
-                    int32_t sum = 0;
-                    for (int i = 0; i < 8; ++i) {
-                        sum += red[r][i];
-                    }
-                    const float   sc_m = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
-                    const int32_t sa_m = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
-                    const int64_t out_row = ot * 16 + r;
-                    dst[m * N + out_row] = ((float) sum - centre_adj * (float) sa_m) * sc_m * unit * s_row[out_row];
-                }
-                __syncthreads();
+                const int64_t out_row = ot0 * 16 + r;
+                dst[m * N + out_row] = ((float) sum - c_sub) * sc_u * s_row[out_row];
             }
         }
     }
@@ -1001,7 +1094,7 @@ static __global__ void fitq_i32_epilogue_had128_kernel(
 }
 
 template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int BM, int NWARPS, bool FUSE_HAD128>
-static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_kernel(
+static __global__ void __launch_bounds__(32 * NWARPS, (BM == 16) ? 4 : 2) fitq_mul_mat_v4_mma_kernel(
         const uint32_t * __restrict__ streams,
         const float    * __restrict__ s_row,
         const int8_t   * __restrict__ a8,
@@ -1031,10 +1124,12 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
     typedef tile< 8, 8, int> tile_B;
     typedef tile<16, 8, int> tile_C;
 #endif
-    constexpr int WM_COUNT  = NWARPS / 4;          // 2 for 8 warps (BM=64), 4 for 16 warps (BM=128)
-    constexpr int WARP_M    = BM / WM_COUNT;       // 32 tokens per warp
-    constexpr int NB_TILES  = WARP_M / tile_C::J;  // 2 on AMD, 4 on NVIDIA (32 acc regs)
-    constexpr int WS_STRIDE = 8;                   // BK=32 -> 8 ints (swizzled, 16 KB double-buffered)
+    constexpr int WN_COUNT  = (BM == 16) ? 8 : 4;
+    constexpr int WM_COUNT  = NWARPS / WN_COUNT;       // 1 for BM=16, 2 for BM=64, 4 for BM=128
+    constexpr int NA_TILES  = 128 / (WN_COUNT * 16);   // 1 for BM=16, 2 for BM=64/128
+    constexpr int WARP_M    = BM / WM_COUNT;           // 16 for BM=16, 32 for BM=64/128
+    constexpr int NB_TILES  = WARP_M / tile_C::J;      // 1/2 AMD, 2/4 NVIDIA
+    constexpr int WS_STRIDE = 8;                       // BK=32 -> 8 ints (swizzled, 16 KB double-buffered)
     constexpr int AS_STRIDE = 8;
 
     const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
@@ -1153,11 +1248,13 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
         return (int) q_packed;
     };
 
-    tile_C C[2][NB_TILES];
+    tile_C C[NA_TILES][NB_TILES];
 
     constexpr int W_ITERS = 16 / NWARPS; // 1 for 16 warps, 2 for 8 warps
+    constexpr bool CHECK_N = (BM == 16);
     const int w_ot     = (NWARPS == 16) ? (warp_id >> 1) : warp_id;
     const int w_it0    = (NWARPS == 16) ? (warp_id & 1)  : 0;
+    const bool w_valid = !CHECK_N || (ot0 + w_ot < ntN);
     const int w_r0     = w_ot * 16 + row0;
     const int w_r1     = w_r0 + 8;
     const int w_swz0   = ((w_r0 >> 2) & 1) << 2;
@@ -1167,7 +1264,8 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
     const int a_col    = tid_flat & 3;
     const int a_col_s  = a_col ^ (((a_ar >> 2) & 1) << 1);
     const int64_t a_row = m0 + a_ar;
-    const bool a_valid  = (a_row < M);
+    const bool a_in_tile = (a_ar < BM);
+    const bool a_valid   = a_in_tile && (a_row < M);
 
     const uint32_t * tile_w = streams + (w_it0 * ntN + ot0 + w_ot) * W_WORDS;
     const int64_t tile_it_stride = ntN * W_WORDS;
@@ -1175,14 +1273,24 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
     // Prologue: load and decode first K-tile (it0 = 0) into smem buffer 0
     #pragma unroll
     for (int it_l = 0; it_l < W_ITERS; ++it_l) {
-        const uint32_t * tw = tile_w + it_l * tile_it_stride;
-        const uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
-        const uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+        uint32_t w_lo = 0u;
+        uint32_t w_hi = 0u;
+        if constexpr (CHECK_N) {
+            if (w_valid) {
+                const uint32_t * tw = tile_w + it_l * tile_it_stride;
+                w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+                w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+            }
+        } else {
+            const uint32_t * tw = tile_w + it_l * tile_it_stride;
+            w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+            w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+        }
         const int c_col = (w_it0 + it_l) * 4 + ph;
         smem.mm.ws[0][w_r0][c_col ^ w_swz0] = decode_step(std::false_type{}, w_lo, w_hi, t0, wi0, wi0_next, rsh0);
         smem.mm.ws[0][w_r1][c_col ^ w_swz1] = decode_step(std::true_type{},  w_lo, w_hi, t1, wi1, wi1_next, rsh1);
     }
-    {
+    if (a_in_tile) {
         uint2 v2 = make_uint2(0u, 0u);
         if (a_valid) {
             v2 = ((const uint2 *)(a8 + a_row * a_stride))[a_col];
@@ -1195,7 +1303,7 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
         constexpr int BUF = decltype(buf_tag)::value;
         constexpr int NXT = BUF ^ 1;
         constexpr bool DO_NEXT = decltype(load_next_tag)::value;
-        constexpr int NB_HALF = NB_TILES / 2;
+        constexpr int NB_FIRST = (NB_TILES > 1) ? (NB_TILES / 2) : 1;
 
         uint32_t w_lo_nxt[W_ITERS];
         uint32_t w_hi_nxt[W_ITERS];
@@ -1203,9 +1311,20 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
         if constexpr (DO_NEXT) {
             #pragma unroll
             for (int it_l = 0; it_l < W_ITERS; ++it_l) {
-                const uint32_t * tw = tile_w + (it_nxt + it_l) * tile_it_stride;
-                w_lo_nxt[it_l] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
-                w_hi_nxt[it_l] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+                if constexpr (CHECK_N) {
+                    if (w_valid) {
+                        const uint32_t * tw = tile_w + (it_nxt + it_l) * tile_it_stride;
+                        w_lo_nxt[it_l] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+                        w_hi_nxt[it_l] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+                    } else {
+                        w_lo_nxt[it_l] = 0u;
+                        w_hi_nxt[it_l] = 0u;
+                    }
+                } else {
+                    const uint32_t * tw = tile_w + (it_nxt + it_l) * tile_it_stride;
+                    w_lo_nxt[it_l] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+                    w_hi_nxt[it_l] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+                }
             }
             if (a_valid) {
                 a_nxt2 = ((const uint2 *)(a8 + a_row * a_stride + it_nxt * 16))[a_col];
@@ -1213,17 +1332,17 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
         }
         (void) 0; // separate if constexpr from #pragma unroll (nvcc <= 12.6)
 
-        tile_A A[2];
+        tile_A A[NA_TILES];
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            load_ldmatrix_swizzled<WS_STRIDE>(A[i], &smem.mm.ws[BUF][0][0], (wn * 32 + i * 16) * WS_STRIDE);
+        for (int i = 0; i < NA_TILES; ++i) {
+            load_ldmatrix_swizzled<WS_STRIDE>(A[i], &smem.mm.ws[BUF][0][0], (wn * (NA_TILES * 16) + i * 16) * WS_STRIDE);
         }
         #pragma unroll
-        for (int j = 0; j < NB_HALF; ++j) {
+        for (int j = 0; j < NB_FIRST; ++j) {
             tile_B Bt;
             load_ldmatrix_swizzled<AS_STRIDE>(Bt, &smem.mm.as[BUF][0][0], (wm * WARP_M + j * tile_C::J) * AS_STRIDE);
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < NA_TILES; ++i) {
                 mma(C[i][j], A[i], Bt);
             }
         }
@@ -1234,16 +1353,20 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
                 smem.mm.ws[NXT][w_r0][c_col ^ w_swz0] = decode_step(std::false_type{}, w_lo_nxt[it_l], w_hi_nxt[it_l], t0, wi0, wi0_next, rsh0);
                 smem.mm.ws[NXT][w_r1][c_col ^ w_swz1] = decode_step(std::true_type{},  w_lo_nxt[it_l], w_hi_nxt[it_l], t1, wi1, wi1_next, rsh1);
             }
-            ((uint2 *)(&smem.mm.as[NXT][a_ar][0]))[a_col_s] = a_nxt2;
+            if (a_in_tile) {
+                ((uint2 *)(&smem.mm.as[NXT][a_ar][0]))[a_col_s] = a_nxt2;
+            }
         }
         (void) 0; // separate if constexpr from #pragma unroll (nvcc <= 12.6)
-        #pragma unroll
-        for (int j = NB_HALF; j < NB_TILES; ++j) {
-            tile_B Bt;
-            load_ldmatrix_swizzled<AS_STRIDE>(Bt, &smem.mm.as[BUF][0][0], (wm * WARP_M + j * tile_C::J) * AS_STRIDE);
+        if constexpr (NB_FIRST < NB_TILES) {
             #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                mma(C[i][j], A[i], Bt);
+            for (int j = NB_FIRST; j < NB_TILES; ++j) {
+                tile_B Bt;
+                load_ldmatrix_swizzled<AS_STRIDE>(Bt, &smem.mm.as[BUF][0][0], (wm * WARP_M + j * tile_C::J) * AS_STRIDE);
+                #pragma unroll
+                for (int i = 0; i < NA_TILES; ++i) {
+                    mma(C[i][j], A[i], Bt);
+                }
             }
         }
         __syncthreads();
@@ -1258,9 +1381,10 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
     step_mma(std::integral_constant<int, 1>{}, std::false_type{}, 0);
 
     const float u_scale = FUSE_HAD128 ? (unit * inv_sqrt_128) : unit;
-    const float4 sr4 = ((const float4 *)(s_row + n0))[lane];
+    const bool col_valid = !CHECK_N || (n0 + lane * 4 < N);
+    const float4 sr4 = col_valid ? ((const float4 *)(s_row + n0))[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float4 sr4_s = make_float4(sr4.x * u_scale, sr4.y * u_scale, sr4.z * u_scale, sr4.w * u_scale);
-    const uint32_t sb4 = FUSE_HAD128 ? ((out_signs[(n0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu) : 0u;
+    const uint32_t sb4 = (FUSE_HAD128 && col_valid) ? ((out_signs[(n0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu) : 0u;
 
     for (int mc = 0; mc < BM; mc += 16) {
         if (m0 + mc >= M) {
@@ -1275,14 +1399,14 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
                     continue;
                 }
                 #pragma unroll
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < NA_TILES; ++i) {
                     #pragma unroll
                     for (int l = 0; l < tile_C::ne; ++l) {
                         const int dm_w = j_base + tile_C::get_j(l);
                         if (dm_w >= mc_local && dm_w < mc_local + 16) {
                             const int dr = dm_w - mc_local;
                             if (m0 + mc + dr < M) {
-                                const int r = wn * 32 + i * 16 + tile_C::get_i(l);
+                                const int r = wn * (NA_TILES * 16) + i * 16 + tile_C::get_i(l);
                                 smem.epi[dr][r] = (float) C[i][j].x[l];
                             }
                         }
@@ -1295,7 +1419,7 @@ static __global__ void __launch_bounds__(32 * NWARPS, 2) fitq_mul_mat_v4_mma_ker
         // Each warp processes one entire 128-element row with zero barriers and 128-bit float4 stores
         for (int dr = warp_id; dr < 16; dr += NWARPS) {
             const int64_t m = m0 + mc + dr;
-            if (m < M) {
+            if (m < M && col_valid) {
                 const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
                 const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
                 const float   c_sub = centre_adj * (float) sa_m;
@@ -1588,7 +1712,7 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     // Prefill path: fused zero-LDS dequant + portable INT8 MMA (Tensor Cores / WMMA) + fused Hadamard epilogue
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (ci.V == 4 && M >= 16 && (K % 128 == 0) && (ntN % 8 == 0) && (turing_mma_available(cc) || amd_wmma_available(cc))) {
+    if (ci.V == 4 && M >= 9 && (ntN % 8 == 0 || M <= 16) && (K % 128 == 0) && (turing_mma_available(cc) || amd_wmma_available(cc))) {
         ggml_cuda_pool_alloc<int8_t>  a8_alloc(ctx.pool());
         ggml_cuda_pool_alloc<float>   sc_alloc(ctx.pool());
         ggml_cuda_pool_alloc<int32_t> sa_alloc(ctx.pool());
@@ -1607,7 +1731,7 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             sa_ptr = sa_alloc.get();
         }
 
-        const bool fuse_had128 = (os_ptr != nullptr && rot_out == 128);
+        const bool fuse_had128 = (os_ptr != nullptr && rot_out == 128 && (ntN % 8 == 0));
         const float inv_sqrt_128 = 1.0f / sqrtf(128.0f);
 
         auto launch_mma_cfg = [&](auto tag, auto bm_tag, auto nw_tag, auto had_tag) {
@@ -1615,7 +1739,7 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             constexpr int  BM  = decltype(bm_tag)::value;
             constexpr int  NW  = decltype(nw_tag)::value;
             constexpr bool HAD = decltype(had_tag)::value;
-            dim3 grid((uint32_t)(ntN / 8), (uint32_t)((M + BM - 1) / BM), 1);
+            dim3 grid((uint32_t)((ntN + 7) / 8), (uint32_t)((M + BM - 1) / BM), 1);
             dim3 block(32, NW, 1);
             if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_mul_mat_v4_mma_kernel<1, 32,  7, 0, 1, 0, 14, BM, NW, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
             if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_mul_mat_v4_mma_kernel<2, 32,  8, 0, 1, 0, 16, BM, NW, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
@@ -1636,9 +1760,12 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             if (M >= 96) {
                 if (fuse_had128) launch_mma_cfg(tag, std::integral_constant<int, 128>{}, std::integral_constant<int, 16>{}, std::true_type{});
                 else             launch_mma_cfg(tag, std::integral_constant<int, 128>{}, std::integral_constant<int, 16>{}, std::false_type{});
-            } else {
+            } else if (M >= 17) {
                 if (fuse_had128) launch_mma_cfg(tag, std::integral_constant<int,  64>{}, std::integral_constant<int,  8>{}, std::true_type{});
                 else             launch_mma_cfg(tag, std::integral_constant<int,  64>{}, std::integral_constant<int,  8>{}, std::false_type{});
+            } else {
+                if (fuse_had128) launch_mma_cfg(tag, std::integral_constant<int,  16>{}, std::integral_constant<int,  8>{}, std::true_type{});
+                else             launch_mma_cfg(tag, std::integral_constant<int,  16>{}, std::integral_constant<int,  8>{}, std::false_type{});
             }
         };
 
@@ -1847,30 +1974,59 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             sa_ptr = sa_alloc.get();
         }
 
-        auto launch_cfg = [&](auto tag, auto bm_tag, auto ot_tag) {
-            constexpr int CID = decltype(tag)::value;
-            constexpr int BM  = decltype(bm_tag)::value;
-            constexpr int OTP = decltype(ot_tag)::value;
-            dim3 grid((uint32_t)(ntN / OTP), (uint32_t)((M + BM - 1) / BM), 1);
-            dim3 block(256, 1, 1);
-            if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_mul_mat_v4_kernel<1, 32,  7, 0, 1, 0, 14, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_mul_mat_v4_kernel<2, 32,  8, 0, 1, 0, 16, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_mul_mat_v4_kernel<2, 32, 10, 0, 1, 0, 20, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_mul_mat_v4_kernel<1, 32,  8, 1, 1, 8, 24, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_mul_mat_v4_kernel<1, 24,  6, 2, 1, 4, 28, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_mul_mat_v4_kernel<2, 32,  8, 2, 1, 4, 32, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_mul_mat_v4_kernel<2, 32, 10, 2, 1, 4, 36, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_mul_mat_v4_kernel<2, 32,  8, 3, 4, 7, 40, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_mul_mat_v4_kernel<2, 24,  6, 4, 3, 4, 44, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_mul_mat_v4_kernel<3, 32,  8, 4, 3, 4, 48, BM, OTP><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit);
-            apply_out_hadamard();
+        const float inv_sqrt_128 = 1.0f / sqrtf(128.0f);
+        const bool can_fuse_had128 = (os_ptr != nullptr && rot_out == 128 && ntN >= 64 && (ntN % 8 == 0));
+
+        auto launch_cfg = [&](auto tag, auto ng_tag, auto kw_tag, auto otp_tag, auto bm_tag, auto had_tag) {
+            constexpr int  CID = decltype(tag)::value;
+            constexpr int  NG  = decltype(ng_tag)::value;
+            constexpr int  KW  = decltype(kw_tag)::value;
+            constexpr int  OTP = decltype(otp_tag)::value;
+            constexpr int  BM  = decltype(bm_tag)::value;
+            constexpr bool HAD = decltype(had_tag)::value;
+            dim3 grid((uint32_t)(ntN / (NG * OTP)), (uint32_t)((M + BM - 1) / BM), 1);
+            dim3 block((uint32_t)(NG * KW * 32), 1, 1);
+            if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_mul_mat_v4_small_m_kernel<1, 32,  7, 0, 1, 0, 14, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_mul_mat_v4_small_m_kernel<2, 32,  8, 0, 1, 0, 16, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_mul_mat_v4_small_m_kernel<2, 32, 10, 0, 1, 0, 20, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_mul_mat_v4_small_m_kernel<1, 32,  8, 1, 1, 8, 24, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_mul_mat_v4_small_m_kernel<1, 24,  6, 2, 1, 4, 28, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_mul_mat_v4_small_m_kernel<2, 32,  8, 2, 1, 4, 32, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_mul_mat_v4_small_m_kernel<2, 32, 10, 2, 1, 4, 36, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_mul_mat_v4_small_m_kernel<2, 32,  8, 3, 4, 7, 40, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_mul_mat_v4_small_m_kernel<2, 24,  6, 4, 3, 4, 44, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_mul_mat_v4_small_m_kernel<3, 32,  8, 4, 3, 4, 48, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+            if constexpr (!HAD) {
+                apply_out_hadamard();
+            }
         };
 
         auto launch = [&](auto tag) {
-            if (M >= 16)     launch_cfg(tag, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
-            else if (M >= 8) launch_cfg(tag, std::integral_constant<int,  8>{}, std::integral_constant<int, 1>{});
-            else if (M >= 4) launch_cfg(tag, std::integral_constant<int,  4>{}, std::integral_constant<int, 1>{});
-            else             launch_cfg(tag, std::integral_constant<int,  1>{}, std::integral_constant<int, 1>{});
+            if (M <= 4) {
+                if (can_fuse_had128) {
+                    if (ntN <= 256) {
+                        launch_cfg(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::true_type{});
+                    } else {
+                        launch_cfg(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::true_type{});
+                    }
+                } else if (ntN >= 64 && (ntN % 4 == 0)) {
+                    launch_cfg(tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::false_type{});
+                } else {
+                    launch_cfg(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::false_type{});
+                }
+            } else {
+                if (can_fuse_had128) {
+                    if (ntN <= 256) {
+                        launch_cfg(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
+                    } else {
+                        launch_cfg(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
+                    }
+                } else if (ntN >= 64 && (ntN % 4 == 0)) {
+                    launch_cfg(tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::false_type{});
+                } else {
+                    launch_cfg(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, std::false_type{});
+                }
+            }
         };
 
         switch (code_id) {

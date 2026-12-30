@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-fitq.h"
 
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -297,6 +298,21 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
+// FITQ target model (shared via ctx_other) when the draft shares target embeddings/head
+static const llama_model_muse_glimmer * get_fitq_target_model(const llm_graph_context & g) {
+    if (!g.cparams.ctx_other) {
+        return nullptr;
+    }
+    const auto * model_other = llama_get_model(g.cparams.ctx_other);
+    if (model_other && model_other->arch == LLM_ARCH_MUSE_GLIMMER) {
+        const auto * mg = static_cast<const llama_model_muse_glimmer *>(model_other);
+        if (mg->is_fitq) {
+            return mg;
+        }
+    }
+    return nullptr;
+}
+
 // tok_embd from the target model (shared via ctx_other) when the draft has none
 ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, const llama_model & model) {
     if (model.tok_embd) {
@@ -495,9 +511,17 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_out_ids) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
-    ggml_tensor * inpL = model.dspark_mask_embd
-        ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    ggml_tensor * inpL = nullptr;
+    if (model.dspark_mask_embd) {
+        inpL = build_dspark_inp_block(*this, model, inp_tokens);
+    } else if (!model.tok_embd) {
+        if (const auto * mg = get_fitq_target_model(*this)) {
+            inpL = ggml_fitq_get_rows(ctx0, mg->fitq_tok_embd_q, mg->fitq_tok_embd_scales, inp_tokens);
+        }
+    }
+    if (!inpL) {
+        inpL = ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    }
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -640,8 +664,21 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    if (!model.output) {
+        if (const auto * mg = get_fitq_target_model(*this)) {
+            const auto & lin = mg->fitq_output;
+            if (lin.rot_in > 1) {
+                const int32_t mode = (lin.rot_in == 128 && lin.in_signs != nullptr && ggml_fitq_get_code_info(lin.code_id).V == 4) ? 2 : 0;
+                cur = ggml_fitq_hadamard(ctx0, cur, lin.in_signs, lin.rot_in, mode);
+            }
+            ggml_tensor * out_signs = (lin.rot_out > 1) ? lin.out_signs : nullptr;
+            cur = ggml_fitq_mul_mat(ctx0, lin.streams, lin.s_row, cur, out_signs, lin.code_id, lin.unit, out_signs ? lin.rot_out : 1);
+        } else {
+            cur = build_lora_mm(get_lm_head(*this, model), cur);
+        }
+    } else {
+        cur = build_lora_mm(get_lm_head(*this, model), cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
