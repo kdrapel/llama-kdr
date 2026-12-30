@@ -3500,6 +3500,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_MUSE_GLIMMER:
+            return static_cast<const llama_model_muse_glimmer *>(model)->is_fitq ? LLAMA_ROPE_TYPE_NEOX : LLAMA_ROPE_TYPE_NORM;
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_MUSE_SPARK:
         case LLM_ARCH_PLM:

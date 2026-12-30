@@ -1128,9 +1128,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "FITQ_HADAMARD",
+    "FITQ_MUL_MAT",
+    "FITQ_GET_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1245,9 +1249,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "fitq_hadamard(x,s)",
+    "fitq_mul_mat(w,s,x)",
+    "fitq_get_rows(q,s,ids)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6440,6 +6448,86 @@ struct ggml_tensor * ggml_sleep(
 
     result->op     = GGML_OP_SLEEP;
     result->src[0] = a;
+
+    return result;
+}
+
+// ggml_fitq_hadamard
+
+struct ggml_tensor * ggml_fitq_hadamard(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * signs,
+        int32_t               block_size,
+        int32_t               mode) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(signs->type == GGML_TYPE_I32);
+    GGML_ASSERT(block_size > 0 && (block_size & (block_size - 1)) == 0);
+    GGML_ASSERT(x->ne[0] % block_size == 0);
+    GGML_ASSERT(mode == 0 || mode == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+
+    ggml_set_op_params_i32(result, 0, block_size);
+    ggml_set_op_params_i32(result, 1, mode);
+
+    result->op     = GGML_OP_FITQ_HADAMARD;
+    result->src[0] = x;
+    result->src[1] = signs;
+
+    return result;
+}
+
+// ggml_fitq_mul_mat
+
+struct ggml_tensor * ggml_fitq_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * s_row,
+        struct ggml_tensor  * x,
+        int32_t               code_id,
+        float                 unit) {
+    GGML_ASSERT(streams->type == GGML_TYPE_I32);
+    GGML_ASSERT(s_row->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(s_row->ne[0] == streams->ne[1] * 16);
+    GGML_ASSERT(x->ne[0] == streams->ne[2] * 16);
+
+    int64_t ne[GGML_MAX_DIMS] = { s_row->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+
+    int32_t unit_bits = 0;
+    memcpy(&unit_bits, &unit, sizeof(unit_bits));
+    ggml_set_op_params_i32(result, 0, code_id);
+    ggml_set_op_params_i32(result, 1, unit_bits);
+
+    result->op     = GGML_OP_FITQ_MUL_MAT;
+    result->src[0] = streams;
+    result->src[1] = s_row;
+    result->src[2] = x;
+
+    return result;
+}
+
+// ggml_fitq_get_rows
+
+struct ggml_tensor * ggml_fitq_get_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(q->type == GGML_TYPE_I8);
+    GGML_ASSERT(scales->type == GGML_TYPE_F16);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(q->ne[1] == scales->ne[0]);
+
+    int64_t ne[GGML_MAX_DIMS] = { q->ne[0], ids->ne[0], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+
+    result->op     = GGML_OP_FITQ_GET_ROWS;
+    result->src[0] = q;
+    result->src[1] = scales;
+    result->src[2] = ids;
 
     return result;
 }

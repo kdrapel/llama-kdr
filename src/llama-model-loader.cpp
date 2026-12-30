@@ -1153,6 +1153,35 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             {
                 op_tensor = ggml_scale(ctx, w, 1.0f);
             } break;
+        case GGML_OP_FITQ_HADAMARD:
+            {
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);
+                op_tensor = ggml_fitq_hadamard(ctx, x, w, 128, 0);
+            } break;
+        case GGML_OP_FITQ_MUL_MAT:
+            {
+                if (w->type == GGML_TYPE_I32) {
+                    ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, w->ne[1] * 16);
+                    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[2] * 16, 1);
+                    op_tensor = ggml_fitq_mul_mat(ctx, w, s, x, 0, 1.0f);
+                } else {
+                    ggml_tensor * st = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 32, w->ne[0] / 16, 1);
+                    ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 1);
+                    op_tensor = ggml_fitq_mul_mat(ctx, st, w, x, 0, 1.0f);
+                }
+            } break;
+        case GGML_OP_FITQ_GET_ROWS:
+            {
+                if (w->type == GGML_TYPE_I8) {
+                    ggml_tensor * s   = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, w->ne[1]);
+                    ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+                    op_tensor = ggml_fitq_get_rows(ctx, w, s, ids);
+                } else {
+                    ggml_tensor * q   = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 16, w->ne[0]);
+                    ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+                    op_tensor = ggml_fitq_get_rows(ctx, q, w, ids);
+                }
+            } break;
         default:
             GGML_ABORT("%s: missing test for op %s for tensor %s", __func__, ggml_op_name(op), w->name);
     }
@@ -1320,6 +1349,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         } else if (is_matmul_scale) {
             // scale without a weight
             op = GGML_OP_MUL;
+        } else if (tn.suffix != nullptr && (strcmp(tn.suffix, "weight.streams") == 0 || strcmp(tn.suffix, "weight.s_row") == 0)) {
+            op = GGML_OP_FITQ_MUL_MAT;
+        } else if (tn.suffix != nullptr && (strcmp(tn.suffix, "weight.out_signs") == 0 || strcmp(tn.suffix, "in_signs") == 0)) {
+            op = GGML_OP_FITQ_HADAMARD;
+        } else if (tn.suffix != nullptr && (strcmp(tn.suffix, "weight.q") == 0 || strcmp(tn.suffix, "weight.scales") == 0)) {
+            op = GGML_OP_FITQ_GET_ROWS;
         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {
             op = GGML_OP_MUL_MAT_ID;

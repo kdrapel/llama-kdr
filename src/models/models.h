@@ -1252,6 +1252,48 @@ struct llama_model_muse_glimmer : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    struct fitq_linear_meta {
+        int32_t code_id = -1;
+        float   unit    = 0.0f;
+        int32_t rot_in  = 1;
+        int32_t rot_out = 1;
+    };
+
+    struct fitq_linear {
+        ggml_tensor * streams   = nullptr;
+        ggml_tensor * s_row     = nullptr;
+        ggml_tensor * out_signs = nullptr;
+        ggml_tensor * in_signs  = nullptr;
+        int32_t       code_id   = -1;
+        float         unit      = 0.0f;
+        int32_t       rot_in    = 1;
+        int32_t       rot_out   = 1;
+    };
+
+    struct fitq_layer {
+        fitq_linear wq;
+        fitq_linear wk;
+        fitq_linear wv;
+        fitq_linear wqkv_gate;
+        fitq_linear wo;
+        fitq_linear ffn_gate;
+        fitq_linear ffn_up;
+        fitq_linear ffn_down;
+
+        ggml_tensor * in_signs_qkv      = nullptr;
+        ggml_tensor * in_signs_o        = nullptr;
+        ggml_tensor * in_signs_ffn_gate = nullptr;
+        ggml_tensor * in_signs_ffn_down = nullptr;
+    };
+
+    bool is_fitq = false;
+    std::unordered_map<std::string, fitq_linear_meta> fitq_meta;
+
+    ggml_tensor * fitq_tok_embd_q      = nullptr;
+    ggml_tensor * fitq_tok_embd_scales = nullptr;
+    fitq_linear   fitq_output;
+    std::vector<fitq_layer> fitq_layers;
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
     };

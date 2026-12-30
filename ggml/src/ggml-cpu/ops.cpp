@@ -1,6 +1,7 @@
 #include "ops.h"
 
 #include "ggml-cpu.h"
+#include "ggml-fitq.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
@@ -13052,6 +13053,159 @@ void ggml_compute_forward_lightning_indexer(
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
+        }
+    }
+}
+
+// ggml_compute_forward_fitq_hadamard
+
+void ggml_compute_forward_fitq_hadamard(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x     = dst->src[0];
+    const ggml_tensor * signs = dst->src[1];
+
+    const int32_t block_size = ggml_get_op_params_i32(dst, 0);
+    const int32_t mode       = ggml_get_op_params_i32(dst, 1);
+
+    const int64_t n = x->ne[0];
+    const int64_t m = ggml_nrows(x);
+    const float inv_sqrt_b = 1.0f / sqrtf((float) block_size);
+
+    const uint32_t * sdata = (const uint32_t *) signs->data;
+    const float    * xdata = (const float *) x->data;
+    float          * ddata = (float *) dst->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t row = ith; row < m; row += nth) {
+        const float * xr = xdata + row * n;
+        float       * dr = ddata + row * n;
+
+        for (int64_t b0 = 0; b0 < n; b0 += block_size) {
+            for (int32_t i = 0; i < block_size; ++i) {
+                float v = xr[b0 + i];
+                if (mode == 0) {
+                    const uint32_t bit = (sdata[(b0 + i) >> 5] >> ((b0 + i) & 31)) & 1u;
+                    if (bit) v = -v;
+                }
+                dr[b0 + i] = v;
+            }
+            for (int32_t len = 1; len < block_size; len <<= 1) {
+                for (int32_t i = 0; i < block_size; i += len << 1) {
+                    for (int32_t j = 0; j < len; ++j) {
+                        const float u = dr[b0 + i + j];
+                        const float v = dr[b0 + i + j + len];
+                        dr[b0 + i + j]       = u + v;
+                        dr[b0 + i + j + len] = u - v;
+                    }
+                }
+            }
+            for (int32_t i = 0; i < block_size; ++i) {
+                float v = dr[b0 + i] * inv_sqrt_b;
+                if (mode == 1) {
+                    const uint32_t bit = (sdata[(b0 + i) >> 5] >> ((b0 + i) & 31)) & 1u;
+                    if (bit) v = -v;
+                }
+                dr[b0 + i] = v;
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_fitq_mul_mat
+
+void ggml_compute_forward_fitq_mul_mat(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * streams = dst->src[0];
+    const ggml_tensor * s_row   = dst->src[1];
+    const ggml_tensor * x       = dst->src[2];
+
+    const int32_t code_id   = ggml_get_op_params_i32(dst, 0);
+    const int32_t unit_bits = ggml_get_op_params_i32(dst, 1);
+    float unit = 0.0f;
+    memcpy(&unit, &unit_bits, sizeof(unit));
+
+    const struct ggml_fitq_code_info ci = ggml_fitq_get_code_info(code_id);
+    const int64_t W   = ci.W;
+    const int64_t ntN = streams->ne[1];
+    const int64_t ntK = streams->ne[2];
+    const int64_t N   = ntN * 16;
+    const int64_t K   = ntK * 16;
+    const int64_t M   = ggml_nrows(x);
+    const float centre = ci.centre;
+
+    const uint32_t * wdata = (const uint32_t *) streams->data;
+    const float    * sdata = (const float *) s_row->data;
+    const float    * xdata = (const float *) x->data;
+    float          * ddata = (float *) dst->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    uint8_t tile_q[256];
+
+    for (int64_t ot = ith; ot < ntN; ot += nth) {
+        const int64_t r0 = ot * 16;
+        for (int64_t m = 0; m < M; ++m) {
+            for (int r = 0; r < 16; ++r) {
+                ddata[m * N + r0 + r] = 0.0f;
+            }
+        }
+        for (int64_t it = 0; it < ntK; ++it) {
+            const uint32_t * tile_w = wdata + (it * ntN + ot) * W;
+            ggml_fitq_decode_tile_256(code_id, tile_w, tile_q);
+            const int64_t c0 = it * 16;
+            for (int64_t m = 0; m < M; ++m) {
+                const float * xm = xdata + m * K + c0;
+                float       * dm = ddata + m * N + r0;
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t * qr = tile_q + r * 16;
+                    float sum = 0.0f;
+                    for (int c = 0; c < 16; ++c) {
+                        sum += ((float) qr[c] - centre) * xm[c];
+                    }
+                    dm[r] += sum;
+                }
+            }
+        }
+        for (int64_t m = 0; m < M; ++m) {
+            for (int r = 0; r < 16; ++r) {
+                ddata[m * N + r0 + r] *= unit * sdata[r0 + r];
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_fitq_get_rows
+
+void ggml_compute_forward_fitq_get_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q      = dst->src[0];
+    const ggml_tensor * scales = dst->src[1];
+    const ggml_tensor * ids    = dst->src[2];
+
+    const int64_t d        = q->ne[0];
+    const int64_t n_tokens = ids->ne[0];
+
+    const uint8_t     * qdata = (const uint8_t *) q->data;
+    const ggml_fp16_t * sdata = (const ggml_fp16_t *) scales->data;
+    const int32_t     * idata = (const int32_t *) ids->data;
+    float             * ddata = (float *) dst->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t t = ith; t < n_tokens; t += nth) {
+        const int64_t r = idata[t];
+        const float sc = GGML_CPU_FP16_TO_FP32(sdata[r]);
+        const uint8_t * qr = qdata + r * d;
+        float         * dr = ddata + t * d;
+        for (int64_t j = 0; j < d; ++j) {
+            dr[j] = ((float) qr[j] - 128.0f) * sc;
         }
     }
 }

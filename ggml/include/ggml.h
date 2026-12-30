@@ -437,6 +437,10 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_FITQ_HADAMARD,
+        GGML_OP_FITQ_MUL_MAT,
+        GGML_OP_FITQ_GET_ROWS,
+
         GGML_OP_COUNT,
     };
 
@@ -2716,6 +2720,31 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,   // wait after this tensor has executed, return value is simply a full view of this tensor
             int32_t               us); // amount of time to wait in microseconds
+
+    // FITQ 2.0 operators
+    // x: F32 [N, M, ...], signs: I32 [ceil(N/32)], mode: 0 = H(diag(s)x), 1 = diag(s)(Hx)
+    GGML_API struct ggml_tensor * ggml_fitq_hadamard(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * signs,
+            int32_t               block_size,
+            int32_t               mode);
+
+    // streams: I32 [W, N/16, K/16], s_row: F32 [N], x: F32 [K, M, ...] -> F32 [N, M, ...]
+    GGML_API struct ggml_tensor * ggml_fitq_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * s_row,
+            struct ggml_tensor  * x,
+            int32_t               code_id,
+            float                 unit);
+
+    // q: I8 [d, R], scales: F16 [R], ids: I32 [n_tokens] -> F32 [d, n_tokens]
+    GGML_API struct ggml_tensor * ggml_fitq_get_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * ids);
 
     // loss function
 
