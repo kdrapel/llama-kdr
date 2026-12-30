@@ -23,9 +23,9 @@
 #include <type_traits>
 
 static __global__ void fitq_hadamard_kernel(
-        const float    * x,
-        const uint32_t * signs,
-        float          * dst,
+        const float    * __restrict__ x,
+        const uint32_t * __restrict__ signs,
+        float          * __restrict__ dst,
         int64_t          n,
         int32_t          block_size,
         int32_t          mode,
@@ -473,65 +473,90 @@ static __global__ void fitq_mul_mat_v4_kernel(
     }
 }
 
+template <int BLOCK_SIZE>
 static __global__ void fitq_quantize_a8_token_kernel(
-        const float * x,
-        int8_t      * a8,
-        float       * scale_x,
-        int32_t     * sum_a,
+        const float * __restrict__ x,
+        int8_t      * __restrict__ a8,
+        float       * __restrict__ scale_x,
+        int32_t     * __restrict__ sum_a,
         int64_t       K) {
-    __shared__ float s_max[256];
-    __shared__ int32_t s_sum[256];
+    constexpr int N_WARPS = BLOCK_SIZE / 32;
+    __shared__ float s_max[N_WARPS];
+    __shared__ int32_t s_sum[N_WARPS];
 
-    const int64_t m = (int64_t) blockIdx.x;
-    const int tid   = threadIdx.x;
-    const float * xr = x + m * K;
-    int8_t      * ar = a8 + m * K;
+    const int64_t m   = (int64_t) blockIdx.x;
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const float * xr  = x + m * K;
+    int8_t      * ar  = a8 + m * K;
+
+    const float4 * xr4 = (const float4 *) xr;
+    char4        * ar4 = (char4 *) ar;
+    const int64_t K4   = K >> 2;
 
     float local_max = 0.0f;
-    for (int64_t i = tid; i < K; i += 256) {
-        local_max = fmaxf(local_max, fabsf(xr[i]));
+    for (int64_t i = tid; i < K4; i += BLOCK_SIZE) {
+        const float4 v = xr4[i];
+        local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
     }
-    s_max[tid] = local_max;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, ggml_cuda_shfl_xor(local_max, offset));
+    }
+    if (lane == 0) {
+        s_max[warp_id] = local_max;
+    }
     __syncthreads();
 
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_max[tid] = fmaxf(s_max[tid], s_max[tid + stride]);
+    if (warp_id == 0) {
+        float v = (lane < N_WARPS) ? s_max[lane] : 0.0f;
+        for (int offset = N_WARPS / 2; offset > 0; offset >>= 1) {
+            v = fmaxf(v, ggml_cuda_shfl_xor(v, offset));
         }
-        __syncthreads();
+        if (lane == 0) {
+            s_max[0] = v;
+        }
     }
+    __syncthreads();
 
     const float amax  = fmaxf(s_max[0], 1e-8f);
     const float s_inv = 127.0f / amax;
     const float scale = amax / 127.0f;
 
     int32_t local_sum = 0;
-    for (int64_t i = tid; i < K; i += 256) {
-        int q = (int) rintf(xr[i] * s_inv);
-        q = max(-127, min(127, q));
-        ar[i] = (int8_t) q;
-        local_sum += q;
+    for (int64_t i = tid; i < K4; i += BLOCK_SIZE) {
+        const float4 v = xr4[i];
+        const int qx = max(-127, min(127, (int) rintf(v.x * s_inv)));
+        const int qy = max(-127, min(127, (int) rintf(v.y * s_inv)));
+        const int qz = max(-127, min(127, (int) rintf(v.z * s_inv)));
+        const int qw = max(-127, min(127, (int) rintf(v.w * s_inv)));
+        ar4[i] = make_char4((int8_t) qx, (int8_t) qy, (int8_t) qz, (int8_t) qw);
+        local_sum += qx + qy + qz + qw;
     }
-    s_sum[tid] = local_sum;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += ggml_cuda_shfl_xor(local_sum, offset);
+    }
+    if (lane == 0) {
+        s_sum[warp_id] = local_sum;
+    }
     __syncthreads();
 
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_sum[tid] += s_sum[tid + stride];
+    if (warp_id == 0) {
+        int32_t s = (lane < N_WARPS) ? s_sum[lane] : 0;
+        for (int offset = N_WARPS / 2; offset > 0; offset >>= 1) {
+            s += ggml_cuda_shfl_xor(s, offset);
         }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        scale_x[m] = scale;
-        sum_a[m]   = s_sum[0];
+        if (lane == 0) {
+            scale_x[m] = scale;
+            sum_a[m]   = s;
+        }
     }
 }
 
 template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
 static __global__ void fitq_dequant_i8_v4_kernel(
-        const uint32_t * streams,
-        int8_t         * w_i8,
+        const uint32_t * __restrict__ streams,
+        int8_t         * __restrict__ w_i8,
         int64_t          ntN,
         int64_t          /*ntK*/,
         int64_t          ot_start,
@@ -646,11 +671,11 @@ static __global__ void fitq_dequant_i8_v4_kernel(
 }
 
 static __global__ void fitq_i32_epilogue_kernel(
-        const int32_t * acc_i32,
-        const float   * s_row,
-        const float   * scale_x,
-        const int32_t * sum_a,
-        float         * dst,
+        const int32_t * __restrict__ acc_i32,
+        const float   * __restrict__ s_row,
+        const float   * __restrict__ scale_x,
+        const int32_t * __restrict__ sum_a,
+        float         * __restrict__ dst,
         int64_t         N,
         int64_t         M,
         int64_t         ot_start,
@@ -683,12 +708,12 @@ static __global__ void fitq_i32_epilogue_kernel(
 
 template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
 static __global__ void fitq_mul_mat_v4_m1_kernel(
-        const uint32_t * streams,
-        const float    * s_row,
-        const int8_t   * a8,
-        const float    * scale_x,
-        const int32_t  * sum_a,
-        float          * dst,
+        const uint32_t * __restrict__ streams,
+        const float    * __restrict__ s_row,
+        const int8_t   * __restrict__ a8,
+        const float    * __restrict__ scale_x,
+        const int32_t  * __restrict__ sum_a,
+        float          * __restrict__ dst,
         int64_t          ntN,
         int64_t          ntK,
         int64_t          /*N*/,
@@ -703,7 +728,7 @@ static __global__ void fitq_mul_mat_v4_m1_kernel(
 
     const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
 
-    __shared__ uint4 w_s4[16][12];
+    __shared__ uint4 w_s4[32][12];
     uint32_t (*w_s)[48] = reinterpret_cast<uint32_t (*)[48]>(w_s4);
 
     const int64_t ot  = (int64_t) blockIdx.x;
@@ -773,8 +798,11 @@ static __global__ void fitq_mul_mat_v4_m1_kernel(
     int32_t acc0 = 0;
     int32_t acc1 = 0;
 
-    for (int64_t it = warp_id; it < ntK; it += 16) {
-        const uint32_t * tile_w = streams + (it * ntN + ot) * W_WORDS;
+    const uint32_t * tile_w = streams + ((int64_t) warp_id * ntN + ot) * W_WORDS;
+    const int64_t tile_stride = (int64_t) 32 * ntN * W_WORDS;
+    const int8_t * a8_p = a8 + (int64_t) warp_id * 16 + col;
+
+    for (int64_t it = warp_id; it < ntK; it += 32, tile_w += tile_stride, a8_p += 32 * 16) {
         if constexpr (W_WORDS % 4 == 0) {
             if (lane < W_WORDS / 4) {
                 w_s4[warp_id][lane] = ((const uint4 *) tile_w)[lane];
@@ -787,12 +815,12 @@ static __global__ void fitq_mul_mat_v4_m1_kernel(
                 w_s[warp_id][lane + 32] = tile_w[lane + 32];
             }
         }
+        const int32_t a_packed = *(const int32_t *) a8_p;
         __syncwarp();
         const uint32_t q0 = decode_step(w_s[warp_id], t0, wi0, rshift0, hi_mask0, n_lo0);
         const uint32_t q1 = decode_step(w_s[warp_id], t1, wi1, rshift1, hi_mask1, n_lo1);
         __syncwarp();
 
-        const int32_t a_packed = *(const int32_t *)(a8 + it * 16 + col);
         acc0 = ggml_cuda_dp4a((int32_t) q0, a_packed, acc0);
         acc1 = ggml_cuda_dp4a((int32_t) q1, a_packed, acc1);
     }
@@ -802,7 +830,7 @@ static __global__ void fitq_mul_mat_v4_m1_kernel(
     acc1 += ggml_cuda_shfl_xor(acc1, 1);
     acc1 += ggml_cuda_shfl_xor(acc1, 2);
 
-    __shared__ int32_t red[16][16];
+    __shared__ int32_t red[16][33];
     if ((lane & 3) == 0) {
         red[row0][warp_id] = acc0;
         red[row1][warp_id] = acc1;
@@ -812,7 +840,7 @@ static __global__ void fitq_mul_mat_v4_m1_kernel(
     if (threadIdx.x < 16) {
         const int r = threadIdx.x;
         int32_t sum = 0;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 32; ++i) {
             sum += red[r][i];
         }
         const int64_t out_row = ot * 16 + r;
@@ -848,7 +876,7 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_cuda_pool_alloc<float>   scale_x(ctx.pool(), (size_t) M);
         ggml_cuda_pool_alloc<int32_t> sum_a(ctx.pool(), (size_t) M);
 
-        fitq_quantize_a8_token_kernel<<<(uint32_t) M, 256, 0, ctx.stream()>>>(
+        fitq_quantize_a8_token_kernel<256><<<(uint32_t) M, 256, 0, ctx.stream()>>>(
             x_ptr, a8.get(), scale_x.get(), sum_a.get(), K);
 
         const int64_t max_chunk_bytes = 12ll * 1024 * 1024; // 12 MiB L2-resident sweet spot
@@ -921,13 +949,13 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_cuda_pool_alloc<float>   scale_x(ctx.pool(), 1);
         ggml_cuda_pool_alloc<int32_t> sum_a(ctx.pool(), 1);
 
-        fitq_quantize_a8_token_kernel<<<1, 256, 0, ctx.stream()>>>(
+        fitq_quantize_a8_token_kernel<1024><<<1, 1024, 0, ctx.stream()>>>(
             x_ptr, a8.get(), scale_x.get(), sum_a.get(), K);
 
         auto launch_m1 = [&](auto tag) {
             constexpr int CID = decltype(tag)::value;
             dim3 grid((uint32_t) ntN, 1, 1);
-            dim3 block(512, 1, 1);
+            dim3 block(1024, 1, 1);
             if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_mul_mat_v4_m1_kernel<1, 32,  7, 0, 1, 0, 14><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8.get(), scale_x.get(), sum_a.get(), d_ptr, ntN, ntK, N, ci.centre, unit);
             if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_mul_mat_v4_m1_kernel<2, 32,  8, 0, 1, 0, 16><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8.get(), scale_x.get(), sum_a.get(), d_ptr, ntN, ntK, N, ci.centre, unit);
             if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_mul_mat_v4_m1_kernel<2, 32, 10, 0, 1, 0, 20><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8.get(), scale_x.get(), sum_a.get(), d_ptr, ntN, ntK, N, ci.centre, unit);
