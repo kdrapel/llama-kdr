@@ -6464,9 +6464,16 @@ struct ggml_tensor * ggml_fitq_hadamard(
     GGML_ASSERT(signs->type == GGML_TYPE_I32);
     GGML_ASSERT(block_size > 0 && (block_size & (block_size - 1)) == 0);
     GGML_ASSERT(x->ne[0] % block_size == 0);
-    GGML_ASSERT(mode == 0 || mode == 1);
+    GGML_ASSERT(mode == 0 || mode == 1 || mode == 2);
 
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    struct ggml_tensor * result = NULL;
+    if (mode == 2) {
+        GGML_ASSERT(x->ne[0] % 16 == 0);
+        int64_t ne[GGML_MAX_DIMS] = { x->ne[0] + 16, x->ne[1], x->ne[2], x->ne[3] };
+        result = ggml_new_tensor(ctx, GGML_TYPE_I8, GGML_MAX_DIMS, ne);
+    } else {
+        result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    }
 
     ggml_set_op_params_i32(result, 0, block_size);
     ggml_set_op_params_i32(result, 1, mode);
@@ -6491,9 +6498,10 @@ struct ggml_tensor * ggml_fitq_mul_mat(
         int32_t               rot_out) {
     GGML_ASSERT(streams->type == GGML_TYPE_I32);
     GGML_ASSERT(s_row->type == GGML_TYPE_F32);
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_I8);
     GGML_ASSERT(s_row->ne[0] == streams->ne[1] * 16);
-    GGML_ASSERT(x->ne[0] == streams->ne[2] * 16);
+    GGML_ASSERT((x->type == GGML_TYPE_F32 && x->ne[0] == streams->ne[2] * 16) ||
+                (x->type == GGML_TYPE_I8  && x->ne[0] == streams->ne[2] * 16 + 16));
     if (out_signs != NULL) {
         GGML_ASSERT(out_signs->type == GGML_TYPE_I32);
         GGML_ASSERT(rot_out > 1 && (rot_out & (rot_out - 1)) == 0);

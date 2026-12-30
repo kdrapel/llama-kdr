@@ -4159,7 +4159,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_FITQ_HADAMARD:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_FITQ_MUL_MAT:
-            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_I8);
         case GGML_OP_FITQ_GET_ROWS:
             return op->src[0]->type == GGML_TYPE_I8 && op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_I32;
         case GGML_OP_CUSTOM:

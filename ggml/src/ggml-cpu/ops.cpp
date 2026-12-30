@@ -13074,10 +13074,63 @@ void ggml_compute_forward_fitq_hadamard(
 
     const uint32_t * sdata = (const uint32_t *) signs->data;
     const float    * xdata = (const float *) x->data;
-    float          * ddata = (float *) dst->data;
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    if (mode == 2) {
+        int8_t * ddata_i8 = (int8_t *) dst->data;
+        const int64_t a_stride = n + 16;
+        std::vector<float> tmp((size_t) n);
+
+        for (int64_t row = ith; row < m; row += nth) {
+            const float * xr = xdata + row * n;
+            int8_t      * ar = ddata_i8 + row * a_stride;
+            float amax = 0.0f;
+
+            for (int64_t b0 = 0; b0 < n; b0 += block_size) {
+                for (int32_t i = 0; i < block_size; ++i) {
+                    float v = xr[b0 + i];
+                    const uint32_t bit = (sdata[(b0 + i) >> 5] >> ((b0 + i) & 31)) & 1u;
+                    if (bit) v = -v;
+                    tmp[b0 + i] = v;
+                }
+                for (int32_t len = 1; len < block_size; len <<= 1) {
+                    for (int32_t i = 0; i < block_size; i += len << 1) {
+                        for (int32_t j = 0; j < len; ++j) {
+                            const float u = tmp[b0 + i + j];
+                            const float v = tmp[b0 + i + j + len];
+                            tmp[b0 + i + j]       = u + v;
+                            tmp[b0 + i + j + len] = u - v;
+                        }
+                    }
+                }
+                for (int32_t i = 0; i < block_size; ++i) {
+                    const float v = tmp[b0 + i] * inv_sqrt_b;
+                    tmp[b0 + i] = v;
+                    const float av = fabsf(v);
+                    if (av > amax) amax = av;
+                }
+            }
+
+            amax = fmaxf(amax, 1e-8f);
+            const float s_inv = 127.0f / amax;
+            const float scale = amax / 127.0f;
+            int32_t sum_a = 0;
+            for (int64_t j = 0; j < n; ++j) {
+                int q = (int) rintf(tmp[j] * s_inv);
+                if (q < -127) q = -127;
+                if (q >  127) q =  127;
+                ar[j] = (int8_t) q;
+                sum_a += q;
+            }
+            memcpy(ar + n,     &scale, sizeof(scale));
+            memcpy(ar + n + 4, &sum_a, sizeof(sum_a));
+        }
+        return;
+    }
+
+    float * ddata = (float *) dst->data;
 
     for (int64_t row = ith; row < m; row += nth) {
         const float * xr = xdata + row * n;
@@ -13137,10 +13190,13 @@ void ggml_compute_forward_fitq_mul_mat(
     const int64_t M   = ggml_nrows(x);
     const float centre = ci.centre;
 
-    const uint32_t * wdata = (const uint32_t *) streams->data;
-    const float    * sdata = (const float *) s_row->data;
-    const float    * xdata = (const float *) x->data;
-    float          * ddata = (float *) dst->data;
+    const uint32_t * wdata    = (const uint32_t *) streams->data;
+    const float    * sdata    = (const float *) s_row->data;
+    const bool       x_is_i8  = (x->type == GGML_TYPE_I8);
+    const float    * xdata    = x_is_i8 ? NULL : (const float *) x->data;
+    const int8_t   * xdata_i8 = x_is_i8 ? (const int8_t *) x->data : NULL;
+    const int64_t    a_stride = K + 16;
+    float          * ddata    = (float *) dst->data;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -13159,15 +13215,29 @@ void ggml_compute_forward_fitq_mul_mat(
             ggml_fitq_decode_tile_256(code_id, tile_w, tile_q);
             const int64_t c0 = it * 16;
             for (int64_t m = 0; m < M; ++m) {
-                const float * xm = xdata + m * K + c0;
-                float       * dm = ddata + m * N + r0;
-                for (int r = 0; r < 16; ++r) {
-                    const uint8_t * qr = tile_q + r * 16;
-                    float sum = 0.0f;
-                    for (int c = 0; c < 16; ++c) {
-                        sum += ((float) qr[c] - centre) * xm[c];
+                float * dm = ddata + m * N + r0;
+                if (x_is_i8) {
+                    const int8_t * xm8 = xdata_i8 + m * a_stride + c0;
+                    float sc_x = 0.0f;
+                    memcpy(&sc_x, xdata_i8 + m * a_stride + K, sizeof(sc_x));
+                    for (int r = 0; r < 16; ++r) {
+                        const uint8_t * qr = tile_q + r * 16;
+                        float sum = 0.0f;
+                        for (int c = 0; c < 16; ++c) {
+                            sum += ((float) qr[c] - centre) * ((float) xm8[c] * sc_x);
+                        }
+                        dm[r] += sum;
                     }
-                    dm[r] += sum;
+                } else {
+                    const float * xm = xdata + m * K + c0;
+                    for (int r = 0; r < 16; ++r) {
+                        const uint8_t * qr = tile_q + r * 16;
+                        float sum = 0.0f;
+                        for (int c = 0; c < 16; ++c) {
+                            sum += ((float) qr[c] - centre) * xm[c];
+                        }
+                        dm[r] += sum;
+                    }
                 }
             }
         }
