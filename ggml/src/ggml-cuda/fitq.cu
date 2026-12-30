@@ -303,12 +303,12 @@ static __global__ void fitq_mul_mat_v4_kernel(
 
     constexpr int B  = 64 * KS_C;
     constexpr int WC = (B + 31) / 32;
-    constexpr uint32_t ST_MASK = (L_BITS == 32) ? 0xFFFFFFFFu : ((1u << L_BITS) - 1u);
     constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
 
     const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
 
-    __shared__ uint32_t w_s[8][48];
+    __shared__ uint4    w_s4[8][12];
+    uint32_t (*w_s)[48] = reinterpret_cast<uint32_t (*)[48]>(w_s4);
 
     const int64_t ot0 = (int64_t) blockIdx.x * OT_PER_BLOCK;
     const int64_t m0  = (int64_t) blockIdx.y * BM;
@@ -325,13 +325,19 @@ static __global__ void fitq_mul_mat_v4_kernel(
     if (start_bit0 < 0) start_bit0 += B;
     const bool wraps0 = (start_bit0 + L_BITS > B);
     const int wi0     = start_bit0 >> 5;
-    const int rshift0 = 64 - (start_bit0 & 31) - L_BITS;
+    const int n_hi0   = wraps0 ? (B - start_bit0) : L_BITS;
+    const int n_lo0   = L_BITS - n_hi0;
+    const int rshift0 = 64 - (start_bit0 & 31) - n_hi0;
+    const uint32_t hi_mask0 = (n_hi0 == 32) ? 0xFFFFFFFFu : ((1u << n_hi0) - 1u);
 
     int start_bit1 = (t1 + 1) * KS_C - L_BITS;
     if (start_bit1 < 0) start_bit1 += B;
     const bool wraps1 = (start_bit1 + L_BITS > B);
     const int wi1     = start_bit1 >> 5;
-    const int rshift1 = 64 - (start_bit1 & 31) - L_BITS;
+    const int n_hi1   = wraps1 ? (B - start_bit1) : L_BITS;
+    const int n_lo1   = L_BITS - n_hi1;
+    const int rshift1 = 64 - (start_bit1 & 31) - n_hi1;
+    const uint32_t hi_mask1 = (n_hi1 == 32) ? 0xFFFFFFFFu : ((1u << n_hi1) - 1u);
 
     const int ph = lane & 3;
     const uint32_t k0 = K0[ph];
@@ -339,18 +345,12 @@ static __global__ void fitq_mul_mat_v4_kernel(
 
     const int64_t nb = ntK / 8;
 
-    auto decode_step = [&](const uint32_t * w_tile, int t, int start_bit, bool wraps, int wi, int rshift) -> uint32_t {
-        uint32_t st = 0u;
-        if (!wraps) {
-            const uint64_t hi = (uint64_t) w_tile[wi];
-            const uint64_t lo = (wi + 1 < WC) ? (uint64_t) w_tile[wi + 1] : 0ull;
-            st = (uint32_t)(((hi << 32) | lo) >> rshift) & ST_MASK;
-        } else {
-            for (int i = 0; i < L_BITS; ++i) {
-                int pos = start_bit + i;
-                if (pos >= B) pos -= B;
-                st = (st << 1) | (uint32_t) ggml_fitq_get_bit_msb(w_tile, pos);
-            }
+    auto decode_step = [&](const uint32_t * w_tile, int t, int wi, int rshift, uint32_t hi_mask, int n_lo) -> uint32_t {
+        const uint64_t hi = (uint64_t) w_tile[wi];
+        const uint64_t lo = (wi + 1 < WC) ? (uint64_t) w_tile[wi + 1] : 0ull;
+        uint32_t st = (uint32_t)(((hi << 32) | lo) >> rshift) & hi_mask;
+        if (n_lo > 0) {
+            st = (st << n_lo) | (w_tile[0] >> (32 - n_lo));
         }
 
         const uint32_t A = st * k0;
@@ -393,15 +393,21 @@ static __global__ void fitq_mul_mat_v4_kernel(
 
         for (int oi = 0; oi < OT_PER_BLOCK; ++oi) {
             const uint32_t * tile_w = streams + (it * ntN + ot0 + oi) * W_WORDS;
-            if (lane < W_WORDS) {
-                w_s[warp_id][lane] = tile_w[lane];
-            }
-            if (W_WORDS > 32 && lane + 32 < W_WORDS) {
-                w_s[warp_id][lane + 32] = tile_w[lane + 32];
+            if constexpr (W_WORDS % 4 == 0) {
+                if (lane < W_WORDS / 4) {
+                    w_s4[warp_id][lane] = ((const uint4 *) tile_w)[lane];
+                }
+            } else {
+                if (lane < W_WORDS) {
+                    w_s[warp_id][lane] = tile_w[lane];
+                }
+                if (W_WORDS > 32 && lane + 32 < W_WORDS) {
+                    w_s[warp_id][lane + 32] = tile_w[lane + 32];
+                }
             }
             __syncwarp();
-            q0[oi] = decode_step(w_s[warp_id], t0, start_bit0, wraps0, wi0, rshift0);
-            q1[oi] = decode_step(w_s[warp_id], t1, start_bit1, wraps1, wi1, rshift1);
+            q0[oi] = decode_step(w_s[warp_id], t0, wi0, rshift0, hi_mask0, n_lo0);
+            q1[oi] = decode_step(w_s[warp_id], t1, wi1, rshift1, hi_mask1, n_lo1);
             __syncwarp();
         }
 
@@ -451,6 +457,121 @@ static __global__ void fitq_mul_mat_v4_kernel(
     }
 }
 
+static __global__ void fitq_f32_to_f16_kernel(
+        const float * src,
+        half        * dst,
+        int64_t       n) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n; i += stride) {
+        dst[i] = __float2half(src[i]);
+    }
+}
+
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
+static __global__ void fitq_dequant_f16_v4_kernel(
+        const uint32_t * streams,
+        const float    * s_row,
+        half           * w_f16,
+        int64_t          ntN,
+        int64_t          ntK,
+        int64_t          ot_start,
+        int64_t          cur_ntN,
+        int64_t          K,
+        float            centre,
+        float            unit) {
+    const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+    const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
+
+    constexpr int B  = 64 * KS_C;
+    constexpr int WC = (B + 31) / 32;
+
+    __shared__ uint4 w_s4[8][12];
+    uint32_t (*w_s)[48] = reinterpret_cast<uint32_t (*)[48]>(w_s4);
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int64_t tid_tile = (int64_t) blockIdx.x * 8 + warp_id;
+    if (tid_tile >= cur_ntN * ntK) {
+        return;
+    }
+
+    const int64_t ot_local = tid_tile % cur_ntN;
+    const int64_t it       = tid_tile / cur_ntN;
+    const int64_t ot       = ot_start + ot_local;
+
+    const uint32_t * tile_w = streams + (it * ntN + ot) * W_WORDS;
+    if constexpr (W_WORDS % 4 == 0) {
+        if (lane < W_WORDS / 4) {
+            w_s4[warp_id][lane] = ((const uint4 *) tile_w)[lane];
+        }
+    } else {
+        if (lane < W_WORDS) {
+            w_s[warp_id][lane] = tile_w[lane];
+        }
+        if (W_WORDS > 32 && lane + 32 < W_WORDS) {
+            w_s[warp_id][lane + 32] = tile_w[lane + 32];
+        }
+    }
+    __syncwarp();
+
+    const int ph = lane & 3;
+    const uint32_t k0 = K0[ph];
+    const uint32_t k1 = K1[ph];
+    const int col = ph * 4;
+
+    auto decode_and_store = [&](int t, int row) {
+        int start_bit = (t + 1) * KS_C - L_BITS;
+        if (start_bit < 0) start_bit += B;
+        const bool wraps = (start_bit + L_BITS > B);
+        const int wi     = start_bit >> 5;
+        const int n_hi   = wraps ? (B - start_bit) : L_BITS;
+        const int n_lo   = L_BITS - n_hi;
+        const int rshift = 64 - (start_bit & 31) - n_hi;
+        const uint32_t hi_mask = (n_hi == 32) ? 0xFFFFFFFFu : ((1u << n_hi) - 1u);
+
+        const uint64_t hi = (uint64_t) w_s[warp_id][wi];
+        const uint64_t lo = (wi + 1 < WC) ? (uint64_t) w_s[warp_id][wi + 1] : 0ull;
+        uint32_t st = (uint32_t)(((hi << 32) | lo) >> rshift) & hi_mask;
+        if (n_lo > 0) {
+            st = (st << n_lo) | (w_s[warp_id][0] >> (32 - n_lo));
+        }
+
+        const uint32_t A = st * k0;
+        uint32_t cw = 0u;
+        if constexpr (MODE_ID == 1) {
+            cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+        } else if constexpr (MODE_ID == 2) {
+            const uint32_t Bw = st * k1;
+            cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+        } else {
+            const uint32_t Bw = st * k1;
+            cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+        }
+
+        uint32_t fw_t = 0u;
+        if constexpr (F_BITS > 0) {
+            fw_t = fitq_extract_fine_step(w_s[warp_id] + WC, F_BITS, t);
+        }
+
+        const uint32_t q_packed = (uint32_t) SC * cw + (uint32_t) DELTA * fw_t;
+        const float sc = unit * s_row[ot * 16 + row];
+        half * dst_p = w_f16 + (ot_local * 16 + row) * K + it * 16 + col;
+        const half2 h0 = __floats2half2_rn(
+            ((float)(q_packed & 0xFFu) - centre) * sc,
+            ((float)((q_packed >> 8) & 0xFFu) - centre) * sc);
+        const half2 h1 = __floats2half2_rn(
+            ((float)((q_packed >> 16) & 0xFFu) - centre) * sc,
+            ((float)((q_packed >> 24) & 0xFFu) - centre) * sc);
+        ((half2 *) dst_p)[0] = h0;
+        ((half2 *) dst_p)[1] = h1;
+    };
+
+    const int row0 = lane >> 2;
+    decode_and_store(lane,      row0);
+    decode_and_store(lane + 32, row0 + 8);
+}
+
 void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * streams = dst->src[0];
     const ggml_tensor * s_row   = dst->src[1];
@@ -472,6 +593,70 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const float    * s_ptr = (const float *) s_row->data;
     const float    * x_ptr = (const float *) x->data;
     float          * d_ptr = (float *) dst->data;
+
+    // Prefill path: chunked dequant to FP16 + cublasGemmEx (Tensor Cores / WMMA)
+    if (ci.V == 4 && M >= 16) {
+        ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t)(K * M));
+        {
+            const int64_t n_x = K * M;
+            const int blocks = (int) std::min<int64_t>((n_x + 255) / 256, 4096);
+            fitq_f32_to_f16_kernel<<<blocks, 256, 0, ctx.stream()>>>(x_ptr, x_f16.get(), n_x);
+        }
+
+        const int64_t max_chunk_halfs = 12ll * 1024 * 1024; // 24 MiB L2-friendly cap
+        const int64_t ntN_chunk = std::min<int64_t>(ntN, std::max<int64_t>(32, max_chunk_halfs / (16 * K)));
+        ggml_cuda_pool_alloc<half> w_f16(ctx.pool(), (size_t)(ntN_chunk * 16 * K));
+
+        CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(), ctx.stream()));
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+
+        auto dequant_chunk = [&](auto tag, int64_t ot_start, int64_t cur_ntN) {
+            constexpr int CID = decltype(tag)::value;
+            const int64_t total_tiles = cur_ntN * ntK;
+            dim3 grid((uint32_t)((total_tiles + 7) / 8), 1, 1);
+            dim3 block(256, 1, 1);
+            if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_dequant_f16_v4_kernel<1, 32,  7, 0, 1, 0, 14><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_dequant_f16_v4_kernel<2, 32,  8, 0, 1, 0, 16><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_dequant_f16_v4_kernel<2, 32, 10, 0, 1, 0, 20><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_dequant_f16_v4_kernel<1, 32,  8, 1, 1, 8, 24><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_dequant_f16_v4_kernel<1, 24,  6, 2, 1, 4, 28><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_dequant_f16_v4_kernel<2, 32,  8, 2, 1, 4, 32><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_dequant_f16_v4_kernel<2, 32, 10, 2, 1, 4, 36><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_dequant_f16_v4_kernel<2, 32,  8, 3, 4, 7, 40><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_dequant_f16_v4_kernel<2, 24,  6, 4, 3, 4, 44><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_dequant_f16_v4_kernel<3, 32,  8, 4, 3, 4, 48><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+        };
+
+        auto run_gemm = [&](auto tag) {
+            for (int64_t ot_start = 0; ot_start < ntN; ot_start += ntN_chunk) {
+                const int64_t cur_ntN = std::min<int64_t>(ntN_chunk, ntN - ot_start);
+                dequant_chunk(tag, ot_start, cur_ntN);
+                CUBLAS_CHECK(cublasGemmEx(
+                    ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    (int)(cur_ntN * 16), (int) M, (int) K,
+                    &alpha, w_f16.get(), CUDA_R_16F, (int) K,
+                            x_f16.get(), CUDA_R_16F, (int) K,
+                    &beta,  d_ptr + ot_start * 16, CUDA_R_32F, (int) N,
+                    CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        };
+
+        switch (code_id) {
+            case GGML_FITQ_CODE_FQ1P75: run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ1P75>{}); return;
+            case GGML_FITQ_CODE_FQ2:    run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ2>{});    return;
+            case GGML_FITQ_CODE_FQ2P5:  run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ2P5>{});  return;
+            case GGML_FITQ_CODE_FQ3:    run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ3>{});    return;
+            case GGML_FITQ_CODE_FQ3P5:  run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ3P5>{});  return;
+            case GGML_FITQ_CODE_FQ4:    run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ4>{});    return;
+            case GGML_FITQ_CODE_FQ4P5:  run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ4P5>{});  return;
+            case GGML_FITQ_CODE_FQ5:    run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ5>{});    return;
+            case GGML_FITQ_CODE_FQ5P5:  run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ5P5>{});  return;
+            case GGML_FITQ_CODE_FQ6:    run_gemm(std::integral_constant<int, GGML_FITQ_CODE_FQ6>{});    return;
+            default: break;
+        }
+    }
 
     if (ci.V == 4 && (K % 128 == 0)) {
         const int64_t nb = K / 128;
