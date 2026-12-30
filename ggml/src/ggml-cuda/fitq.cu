@@ -3,6 +3,22 @@
 #include "common-reduce.cuh"
 #include "ggml-fitq.h"
 
+#if defined(GGML_USE_HIP)
+#ifndef CUDA_R_8I
+#define CUDA_R_8I HIPBLAS_R_8I
+#endif
+#ifndef CUDA_R_32I
+#define CUDA_R_32I HIPBLAS_R_32I
+#endif
+#ifndef CUBLAS_COMPUTE_32I
+#if defined(HIPBLAS_V2)
+#define CUBLAS_COMPUTE_32I HIPBLAS_COMPUTE_32I
+#else
+#define CUBLAS_COMPUTE_32I HIPBLAS_R_32I
+#endif
+#endif
+#endif
+
 #include <cstring>
 #include <type_traits>
 
@@ -457,34 +473,76 @@ static __global__ void fitq_mul_mat_v4_kernel(
     }
 }
 
-static __global__ void fitq_f32_to_f16_kernel(
-        const float * src,
-        half        * dst,
-        int64_t       n) {
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t i = idx; i < n; i += stride) {
-        dst[i] = __float2half(src[i]);
+static __global__ void fitq_quantize_a8_token_kernel(
+        const float * x,
+        int8_t      * a8,
+        float       * scale_x,
+        int32_t     * sum_a,
+        int64_t       K) {
+    __shared__ float s_max[256];
+    __shared__ int32_t s_sum[256];
+
+    const int64_t m = (int64_t) blockIdx.x;
+    const int tid   = threadIdx.x;
+    const float * xr = x + m * K;
+    int8_t      * ar = a8 + m * K;
+
+    float local_max = 0.0f;
+    for (int64_t i = tid; i < K; i += 256) {
+        local_max = fmaxf(local_max, fabsf(xr[i]));
+    }
+    s_max[tid] = local_max;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_max[tid] = fmaxf(s_max[tid], s_max[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    const float amax  = fmaxf(s_max[0], 1e-8f);
+    const float s_inv = 127.0f / amax;
+    const float scale = amax / 127.0f;
+
+    int32_t local_sum = 0;
+    for (int64_t i = tid; i < K; i += 256) {
+        int q = (int) rintf(xr[i] * s_inv);
+        q = max(-127, min(127, q));
+        ar[i] = (int8_t) q;
+        local_sum += q;
+    }
+    s_sum[tid] = local_sum;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        scale_x[m] = scale;
+        sum_a[m]   = s_sum[0];
     }
 }
 
 template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
-static __global__ void fitq_dequant_f16_v4_kernel(
+static __global__ void fitq_dequant_i8_v4_kernel(
         const uint32_t * streams,
-        const float    * s_row,
-        half           * w_f16,
+        int8_t         * w_i8,
         int64_t          ntN,
         int64_t          ntK,
         int64_t          ot_start,
         int64_t          cur_ntN,
-        int64_t          K,
-        float            centre,
-        float            unit) {
+        int64_t          K) {
     const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
     const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
 
     constexpr int B  = 64 * KS_C;
     constexpr int WC = (B + 31) / 32;
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
 
     __shared__ uint4 w_s4[8][12];
     uint32_t (*w_s)[48] = reinterpret_cast<uint32_t (*)[48]>(w_s4);
@@ -554,22 +612,37 @@ static __global__ void fitq_dequant_f16_v4_kernel(
             fw_t = fitq_extract_fine_step(w_s[warp_id] + WC, F_BITS, t);
         }
 
-        const uint32_t q_packed = (uint32_t) SC * cw + (uint32_t) DELTA * fw_t;
-        const float sc = unit * s_row[ot * 16 + row];
-        half * dst_p = w_f16 + (ot_local * 16 + row) * K + it * 16 + col;
-        const half2 h0 = __floats2half2_rn(
-            ((float)(q_packed & 0xFFu) - centre) * sc,
-            ((float)((q_packed >> 8) & 0xFFu) - centre) * sc);
-        const half2 h1 = __floats2half2_rn(
-            ((float)((q_packed >> 16) & 0xFFu) - centre) * sc,
-            ((float)((q_packed >> 24) & 0xFFu) - centre) * sc);
-        ((half2 *) dst_p)[0] = h0;
-        ((half2 *) dst_p)[1] = h1;
+        uint32_t q_packed = (uint32_t) SC * cw + (uint32_t) DELTA * fw_t;
+        if constexpr (SIGNED_SHIFT) {
+            q_packed ^= 0x80808080u;
+        }
+        *(uint32_t *)(w_i8 + (ot_local * 16 + row) * K + it * 16 + col) = q_packed;
     };
 
     const int row0 = lane >> 2;
     decode_and_store(lane,      row0);
     decode_and_store(lane + 32, row0 + 8);
+}
+
+static __global__ void fitq_i32_epilogue_kernel(
+        const int32_t * acc_i32,
+        const float   * s_row,
+        const float   * scale_x,
+        const int32_t * sum_a,
+        float         * dst,
+        int64_t         N,
+        int64_t         ot_start,
+        int64_t         cur_N,
+        float           centre_adj,
+        float           unit) {
+    const int64_t r = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int64_t m = (int64_t) blockIdx.y;
+    if (r >= cur_N) {
+        return;
+    }
+    const int64_t out_row = ot_start * 16 + r;
+    const float val = ((float) acc_i32[m * cur_N + r] - centre_adj * (float) sum_a[m]) * scale_x[m] * unit * s_row[out_row];
+    dst[m * N + out_row] = val;
 }
 
 void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -594,52 +667,60 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const float    * x_ptr = (const float *) x->data;
     float          * d_ptr = (float *) dst->data;
 
-    // Prefill path: chunked dequant to FP16 + cublasGemmEx (Tensor Cores / WMMA)
+    // Prefill path: chunked dequant to INT8 + cublasGemmEx (INT8 Tensor Cores / WMMA)
     if (ci.V == 4 && M >= 16) {
-        ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t)(K * M));
-        {
-            const int64_t n_x = K * M;
-            const int blocks = (int) std::min<int64_t>((n_x + 255) / 256, 4096);
-            fitq_f32_to_f16_kernel<<<blocks, 256, 0, ctx.stream()>>>(x_ptr, x_f16.get(), n_x);
-        }
+        ggml_cuda_pool_alloc<int8_t>  a8(ctx.pool(), (size_t)(K * M));
+        ggml_cuda_pool_alloc<float>   scale_x(ctx.pool(), (size_t) M);
+        ggml_cuda_pool_alloc<int32_t> sum_a(ctx.pool(), (size_t) M);
 
-        const int64_t max_chunk_halfs = 12ll * 1024 * 1024; // 24 MiB L2-friendly cap
-        const int64_t ntN_chunk = std::min<int64_t>(ntN, std::max<int64_t>(32, max_chunk_halfs / (16 * K)));
-        ggml_cuda_pool_alloc<half> w_f16(ctx.pool(), (size_t)(ntN_chunk * 16 * K));
+        fitq_quantize_a8_token_kernel<<<(uint32_t) M, 256, 0, ctx.stream()>>>(
+            x_ptr, a8.get(), scale_x.get(), sum_a.get(), K);
+
+        const int64_t max_chunk_bytes = 12ll * 1024 * 1024; // 12 MiB L2-resident cap
+        const int64_t ntN_chunk = std::min<int64_t>(ntN, std::max<int64_t>(32, max_chunk_bytes / (16 * K)));
+        ggml_cuda_pool_alloc<int8_t>  w_i8(ctx.pool(), (size_t)(ntN_chunk * 16 * K));
+        ggml_cuda_pool_alloc<int32_t> acc_i32(ctx.pool(), (size_t)(ntN_chunk * 16 * M));
 
         CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(), ctx.stream()));
-        const float alpha = 1.0f;
-        const float beta  = 0.0f;
+        const int32_t alpha_i = 1;
+        const int32_t beta_i  = 0;
 
         auto dequant_chunk = [&](auto tag, int64_t ot_start, int64_t cur_ntN) {
             constexpr int CID = decltype(tag)::value;
             const int64_t total_tiles = cur_ntN * ntK;
             dim3 grid((uint32_t)((total_tiles + 7) / 8), 1, 1);
             dim3 block(256, 1, 1);
-            if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_dequant_f16_v4_kernel<1, 32,  7, 0, 1, 0, 14><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_dequant_f16_v4_kernel<2, 32,  8, 0, 1, 0, 16><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_dequant_f16_v4_kernel<2, 32, 10, 0, 1, 0, 20><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_dequant_f16_v4_kernel<1, 32,  8, 1, 1, 8, 24><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_dequant_f16_v4_kernel<1, 24,  6, 2, 1, 4, 28><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_dequant_f16_v4_kernel<2, 32,  8, 2, 1, 4, 32><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_dequant_f16_v4_kernel<2, 32, 10, 2, 1, 4, 36><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_dequant_f16_v4_kernel<2, 32,  8, 3, 4, 7, 40><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_dequant_f16_v4_kernel<2, 24,  6, 4, 3, 4, 44><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
-            if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_dequant_f16_v4_kernel<3, 32,  8, 4, 3, 4, 48><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, w_f16.get(), ntN, ntK, ot_start, cur_ntN, K, ci.centre, unit);
+            if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_dequant_i8_v4_kernel<1, 32,  7, 0, 1, 0, 14><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_dequant_i8_v4_kernel<2, 32,  8, 0, 1, 0, 16><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_dequant_i8_v4_kernel<2, 32, 10, 0, 1, 0, 20><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_dequant_i8_v4_kernel<1, 32,  8, 1, 1, 8, 24><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_dequant_i8_v4_kernel<1, 24,  6, 2, 1, 4, 28><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_dequant_i8_v4_kernel<2, 32,  8, 2, 1, 4, 32><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_dequant_i8_v4_kernel<2, 32, 10, 2, 1, 4, 36><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_dequant_i8_v4_kernel<2, 32,  8, 3, 4, 7, 40><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_dequant_i8_v4_kernel<2, 24,  6, 4, 3, 4, 44><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
+            if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_dequant_i8_v4_kernel<3, 32,  8, 4, 3, 4, 48><<<grid, block, 0, ctx.stream()>>>(w_ptr, w_i8.get(), ntN, ntK, ot_start, cur_ntN, K);
         };
 
         auto run_gemm = [&](auto tag) {
+            constexpr int CID = decltype(tag)::value;
+            const bool signed_shift = (CID == GGML_FITQ_CODE_FQ5 || CID == GGML_FITQ_CODE_FQ5P5 || CID == GGML_FITQ_CODE_FQ6);
+            const float centre_adj = signed_shift ? (ci.centre - 128.0f) : ci.centre;
             for (int64_t ot_start = 0; ot_start < ntN; ot_start += ntN_chunk) {
                 const int64_t cur_ntN = std::min<int64_t>(ntN_chunk, ntN - ot_start);
+                const int64_t cur_N   = cur_ntN * 16;
                 dequant_chunk(tag, ot_start, cur_ntN);
                 CUBLAS_CHECK(cublasGemmEx(
                     ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
-                    (int)(cur_ntN * 16), (int) M, (int) K,
-                    &alpha, w_f16.get(), CUDA_R_16F, (int) K,
-                            x_f16.get(), CUDA_R_16F, (int) K,
-                    &beta,  d_ptr + ot_start * 16, CUDA_R_32F, (int) N,
-                    CUBLAS_COMPUTE_32F,
+                    (int) cur_N, (int) M, (int) K,
+                    &alpha_i, w_i8.get(),    CUDA_R_8I,  (int) K,
+                              a8.get(),      CUDA_R_8I,  (int) K,
+                    &beta_i,  acc_i32.get(), CUDA_R_32I, (int) cur_N,
+                    CUBLAS_COMPUTE_32I,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                dim3 e_grid((uint32_t)((cur_N + 255) / 256), (uint32_t) M, 1);
+                fitq_i32_epilogue_kernel<<<e_grid, 256, 0, ctx.stream()>>>(
+                    acc_i32.get(), s_ptr, scale_x.get(), sum_a.get(), d_ptr, N, ot_start, cur_N, centre_adj, unit);
             }
         };
 
