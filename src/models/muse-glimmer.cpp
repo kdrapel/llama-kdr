@@ -114,10 +114,8 @@ static ggml_tensor * build_fitq_mm(
     if (!input_already_rotated && lin.rot_in > 1) {
         cur = ggml_fitq_hadamard(ctx0, cur, lin.in_signs, lin.rot_in, 0);
     }
-    cur = ggml_fitq_mul_mat(ctx0, lin.streams, lin.s_row, cur, lin.code_id, lin.unit);
-    if (lin.rot_out > 1 && lin.out_signs != nullptr) {
-        cur = ggml_fitq_hadamard(ctx0, cur, lin.out_signs, lin.rot_out, 1);
-    }
+    ggml_tensor * out_signs = (lin.rot_out > 1) ? lin.out_signs : nullptr;
+    cur = ggml_fitq_mul_mat(ctx0, lin.streams, lin.s_row, cur, out_signs, lin.code_id, lin.unit, out_signs ? lin.rot_out : 1);
     return cur;
 }
 
@@ -288,16 +286,17 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
         {
             ggml_tensor * attn_inp = cur;
+            ggml_tensor * x_rot_qkv = nullptr;
             ggml_tensor * Qcur;
             ggml_tensor * Kcur;
             ggml_tensor * Vcur;
 
             if (m.is_fitq) {
                 const auto & fl = m.fitq_layers[il];
-                ggml_tensor * x_rot = ggml_fitq_hadamard(ctx0, cur, fl.in_signs_qkv, fl.wq.rot_in, 0);
-                Qcur = build_fitq_mm(ctx0, fl.wq, x_rot, true);
-                Kcur = build_fitq_mm(ctx0, fl.wk, x_rot, true);
-                Vcur = build_fitq_mm(ctx0, fl.wv, x_rot, true);
+                x_rot_qkv = ggml_fitq_hadamard(ctx0, cur, fl.in_signs_qkv, fl.wq.rot_in, 0);
+                Qcur = build_fitq_mm(ctx0, fl.wq, x_rot_qkv, true);
+                Kcur = build_fitq_mm(ctx0, fl.wk, x_rot_qkv, true);
+                Vcur = build_fitq_mm(ctx0, fl.wv, x_rot_qkv, true);
                 Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
                 Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
                 Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -328,12 +327,19 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+                if (x_rot_qkv) {
+                    x_rot_qkv = ggml_get_rows(ctx0, x_rot_qkv, inp_out_ids);
+                }
             }
 
             ggml_tensor * gate;
             if (m.is_fitq) {
                 const auto & fl = m.fitq_layers[il];
-                gate = build_fitq_mm(ctx0, fl.wqkv_gate, attn_inp, false);
+                if (x_rot_qkv && fl.wqkv_gate.rot_in == fl.wq.rot_in) {
+                    gate = build_fitq_mm(ctx0, fl.wqkv_gate, x_rot_qkv, true);
+                } else {
+                    gate = build_fitq_mm(ctx0, fl.wqkv_gate, attn_inp, false);
+                }
             } else {
                 gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
             }

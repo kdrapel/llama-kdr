@@ -6485,13 +6485,20 @@ struct ggml_tensor * ggml_fitq_mul_mat(
         struct ggml_tensor  * streams,
         struct ggml_tensor  * s_row,
         struct ggml_tensor  * x,
+        struct ggml_tensor  * out_signs,
         int32_t               code_id,
-        float                 unit) {
+        float                 unit,
+        int32_t               rot_out) {
     GGML_ASSERT(streams->type == GGML_TYPE_I32);
     GGML_ASSERT(s_row->type == GGML_TYPE_F32);
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(s_row->ne[0] == streams->ne[1] * 16);
     GGML_ASSERT(x->ne[0] == streams->ne[2] * 16);
+    if (out_signs != NULL) {
+        GGML_ASSERT(out_signs->type == GGML_TYPE_I32);
+        GGML_ASSERT(rot_out > 1 && (rot_out & (rot_out - 1)) == 0);
+        GGML_ASSERT(s_row->ne[0] % rot_out == 0);
+    }
 
     int64_t ne[GGML_MAX_DIMS] = { s_row->ne[0], x->ne[1], x->ne[2], x->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
@@ -6500,11 +6507,13 @@ struct ggml_tensor * ggml_fitq_mul_mat(
     memcpy(&unit_bits, &unit, sizeof(unit_bits));
     ggml_set_op_params_i32(result, 0, code_id);
     ggml_set_op_params_i32(result, 1, unit_bits);
+    ggml_set_op_params_i32(result, 2, out_signs != NULL ? rot_out : 1);
 
     result->op     = GGML_OP_FITQ_MUL_MAT;
     result->src[0] = streams;
     result->src[1] = s_row;
     result->src[2] = x;
+    result->src[3] = out_signs;
 
     return result;
 }

@@ -2730,14 +2730,16 @@ extern "C" {
             int32_t               block_size,
             int32_t               mode);
 
-    // streams: I32 [W, N/16, K/16], s_row: F32 [N], x: F32 [K, M, ...] -> F32 [N, M, ...]
+    // streams: I32 [W, N/16, K/16], s_row: F32 [N], x: F32 [K, M, ...], optional out_signs: I32 [ceil(N/32)] -> F32 [N, M, ...]
     GGML_API struct ggml_tensor * ggml_fitq_mul_mat(
             struct ggml_context * ctx,
             struct ggml_tensor  * streams,
             struct ggml_tensor  * s_row,
             struct ggml_tensor  * x,
+            struct ggml_tensor  * out_signs,
             int32_t               code_id,
-            float                 unit);
+            float                 unit,
+            int32_t               rot_out);
 
     // q: I8 [d, R], scales: F16 [R], ids: I32 [n_tokens] -> F32 [d, n_tokens]
     GGML_API struct ggml_tensor * ggml_fitq_get_rows(

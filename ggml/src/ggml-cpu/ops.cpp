@@ -13177,6 +13177,35 @@ void ggml_compute_forward_fitq_mul_mat(
             }
         }
     }
+
+    const ggml_tensor * out_signs = dst->src[3];
+    const int32_t rot_out = ggml_get_op_params_i32(dst, 2);
+    if (out_signs != NULL && rot_out > 1) {
+        ggml_barrier(params->threadpool);
+        const uint32_t * osdata = (const uint32_t *) out_signs->data;
+        const float inv_sqrt_b = 1.0f / sqrtf((float) rot_out);
+        for (int64_t row = ith; row < M; row += nth) {
+            float * dr = ddata + row * N;
+            for (int64_t b0 = 0; b0 < N; b0 += rot_out) {
+                for (int32_t len = 1; len < rot_out; len <<= 1) {
+                    for (int32_t i = 0; i < rot_out; i += len << 1) {
+                        for (int32_t j = 0; j < len; ++j) {
+                            const float u = dr[b0 + i + j];
+                            const float v = dr[b0 + i + j + len];
+                            dr[b0 + i + j]       = u + v;
+                            dr[b0 + i + j + len] = u - v;
+                        }
+                    }
+                }
+                for (int32_t i = 0; i < rot_out; ++i) {
+                    float v = dr[b0 + i] * inv_sqrt_b;
+                    const uint32_t bit = (osdata[(b0 + i) >> 5] >> ((b0 + i) & 31)) & 1u;
+                    if (bit) v = -v;
+                    dr[b0 + i] = v;
+                }
+            }
+        }
+    }
 }
 
 // ggml_compute_forward_fitq_get_rows

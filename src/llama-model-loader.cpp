@@ -1163,11 +1163,11 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 if (w->type == GGML_TYPE_I32) {
                     ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, w->ne[1] * 16);
                     ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[2] * 16, 1);
-                    op_tensor = ggml_fitq_mul_mat(ctx, w, s, x, 0, 1.0f);
+                    op_tensor = ggml_fitq_mul_mat(ctx, w, s, x, nullptr, 0, 1.0f, 1);
                 } else {
                     ggml_tensor * st = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 32, w->ne[0] / 16, 1);
                     ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 1);
-                    op_tensor = ggml_fitq_mul_mat(ctx, st, w, x, 0, 1.0f);
+                    op_tensor = ggml_fitq_mul_mat(ctx, st, w, x, nullptr, 0, 1.0f, 1);
                 }
             } break;
         case GGML_OP_FITQ_GET_ROWS:
