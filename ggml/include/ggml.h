@@ -2748,6 +2748,15 @@ extern "C" {
             struct ggml_tensor  * scales,
             struct ggml_tensor  * ids);
 
+    // streams: I32 [W, N/16, K/16], s_row: F32 [N], ids: I32 [n_tokens] -> F32 [K, n_tokens]
+    GGML_API struct ggml_tensor * ggml_fitq_get_rows_streams(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * s_row,
+            struct ggml_tensor  * ids,
+            int32_t               code_id,
+            float                 unit);
+
     // loss function
 
     GGML_API struct ggml_tensor * ggml_cross_entropy_loss(

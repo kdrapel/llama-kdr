@@ -5,6 +5,155 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <cstdlib>
+
+namespace {
+
+static bool json_find_string_value(const std::string & json, const std::string & key, std::string & out, size_t start = 0, size_t end = std::string::npos) {
+    if (end == std::string::npos) {
+        end = json.size();
+    }
+    const std::string needle = "\"" + key + "\":\"";
+    const size_t pos = json.find(needle, start);
+    if (pos == std::string::npos || pos >= end) {
+        return false;
+    }
+    const size_t val_start = pos + needle.size();
+    const size_t val_end   = json.find('"', val_start);
+    if (val_end == std::string::npos || val_end > end) {
+        return false;
+    }
+    out = json.substr(val_start, val_end - val_start);
+    return true;
+}
+
+static bool json_find_number_value(const std::string & json, const std::string & key, double & out, size_t start, size_t end) {
+    const std::string needle = "\"" + key + "\":";
+    const size_t pos = json.find(needle, start);
+    if (pos == std::string::npos || pos >= end) {
+        return false;
+    }
+    const char * p = json.c_str() + pos + needle.size();
+    char * endptr = nullptr;
+    out = std::strtod(p, &endptr);
+    return endptr != p;
+}
+
+static void parse_dflash_fitq_meta(
+        const std::string & manifest,
+        const std::string & tensor_map,
+        std::unordered_map<std::string, llama_model_dflash::fitq_linear_meta> & out_meta) {
+    // tensor_map maps "<sf_name>.streams" -> "<gguf_base>.streams"
+    const std::string suffix = ".streams";
+    size_t pos = 0;
+    while ((pos = tensor_map.find('"', pos)) != std::string::npos) {
+        const size_t k_start = pos + 1;
+        const size_t k_end = tensor_map.find('"', k_start);
+        if (k_end == std::string::npos) break;
+        const size_t v_quote1 = tensor_map.find('"', k_end + 1);
+        if (v_quote1 == std::string::npos) break;
+        const size_t v_start = v_quote1 + 1;
+        const size_t v_end = tensor_map.find('"', v_start);
+        if (v_end == std::string::npos) break;
+        pos = v_end + 1;
+
+        const std::string sf_key   = tensor_map.substr(k_start, k_end - k_start);
+        const std::string gguf_key = tensor_map.substr(v_start, v_end - v_start);
+        if (sf_key.size() <= suffix.size() || sf_key.compare(sf_key.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        if (gguf_key.size() <= suffix.size() || gguf_key.compare(gguf_key.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        const std::string sf_base   = sf_key.substr(0, sf_key.size() - suffix.size());
+        const std::string gguf_base = gguf_key.substr(0, gguf_key.size() - suffix.size());
+
+        const std::string entry_needle = "\"" + sf_base + "\":{";
+        const size_t entry_pos = manifest.find(entry_needle);
+        if (entry_pos == std::string::npos) {
+            throw std::runtime_error("FITQ manifest missing entry for " + sf_base);
+        }
+        const size_t obj_start = entry_pos + entry_needle.size() - 1;
+        int depth = 0;
+        size_t obj_end = obj_start;
+        for (; obj_end < manifest.size(); ++obj_end) {
+            if (manifest[obj_end] == '{') depth++;
+            else if (manifest[obj_end] == '}') {
+                depth--;
+                if (depth == 0) break;
+            }
+        }
+
+        std::string code_str;
+        double unit_d = 0.0, rot_in_d = 1.0, rot_out_d = 1.0;
+        if (!json_find_string_value(manifest, "code", code_str, obj_start, obj_end)) {
+            throw std::runtime_error("FITQ manifest missing code for " + sf_base);
+        }
+        const int32_t code_id = ggml_fitq_code_from_name(code_str.c_str());
+        if (code_id < 0) {
+            throw std::runtime_error("FITQ unsupported code '" + code_str + "' for " + sf_base);
+        }
+        if (!json_find_number_value(manifest, "unit", unit_d, obj_start, obj_end)) {
+            throw std::runtime_error("FITQ manifest missing unit for " + sf_base);
+        }
+        json_find_number_value(manifest, "rot_in", rot_in_d, obj_start, obj_end);
+        json_find_number_value(manifest, "rot_out", rot_out_d, obj_start, obj_end);
+
+        llama_model_dflash::fitq_linear_meta m;
+        m.code_id = code_id;
+        m.unit    = (float) unit_d;
+        m.rot_in  = (int32_t) rot_in_d;
+        m.rot_out = (int32_t) rot_out_d;
+        out_meta[gguf_base] = m;
+    }
+}
+
+} // namespace
+
+llama_model_dflash::fitq_linear llama_model_dflash::load_fitq_linear(
+        enum llm_tensor t, int bid, const std::string & base, int64_t K, int64_t N) {
+    auto it = fitq_meta.find(base);
+    if (it == fitq_meta.end()) {
+        throw std::runtime_error("FITQ metadata missing for tensor " + base);
+    }
+    const auto & m = it->second;
+    const struct ggml_fitq_code_info ci = ggml_fitq_get_code_info(m.code_id);
+
+    fitq_linear lin;
+    lin.code_id = m.code_id;
+    lin.unit    = m.unit;
+    lin.rot_in  = m.rot_in;
+    lin.rot_out = m.rot_out;
+    lin.streams = create_tensor(bid >= 0 ? tn(t, "weight.streams", bid) : tn(t, "weight.streams"), { ci.W, N / 16, K / 16 }, 0);
+    lin.s_row   = create_tensor(bid >= 0 ? tn(t, "weight.s_row", bid)   : tn(t, "weight.s_row"),   { N }, 0);
+    if (m.rot_in > 1) {
+        lin.in_signs = create_tensor(bid >= 0 ? tn(t, "in_signs", bid) : tn(t, "in_signs"), { (K + 31) / 32 }, 0);
+    }
+    if (m.rot_out > 1) {
+        lin.out_signs = create_tensor(bid >= 0 ? tn(t, "weight.out_signs", bid) : tn(t, "weight.out_signs"), { (N + 31) / 32 }, 0);
+    }
+    return lin;
+}
+
+ggml_tensor * llama_model_dflash::build_fitq_mm(ggml_context * ctx0, const fitq_linear & lin, ggml_tensor * x) {
+    ggml_tensor * cur = x;
+    if (lin.rot_in > 1) {
+        const int32_t mode = (lin.rot_in == 128 && lin.in_signs != nullptr && ggml_fitq_get_code_info(lin.code_id).V == 4) ? 2 : 0;
+        cur = ggml_fitq_hadamard(ctx0, cur, lin.in_signs, lin.rot_in, mode);
+    }
+    ggml_tensor * out_signs = (lin.rot_out > 1) ? lin.out_signs : nullptr;
+    return ggml_fitq_mul_mat(ctx0, lin.streams, lin.s_row, cur, out_signs, lin.code_id, lin.unit, out_signs ? lin.rot_out : 1);
+}
+
+ggml_tensor * llama_model_dflash::build_fitq_get_rows(ggml_context * ctx0, const fitq_linear & lin, ggml_tensor * ids) {
+    ggml_tensor * rows = ggml_fitq_get_rows_streams(ctx0, lin.streams, lin.s_row, ids, lin.code_id, lin.unit);
+    if (lin.rot_in > 1 && lin.in_signs != nullptr) {
+        // invert input Hadamard rotation (W * D_in * H) * H * D_in = W
+        rows = ggml_fitq_hadamard(ctx0, rows, lin.in_signs, lin.rot_in, 1);
+    }
+    return rows;
+}
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -40,7 +189,8 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
-    const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
+    const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr ||
+                              ml.get_tensor_meta("selector_hidden.weight.streams") != nullptr;
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     if (has_markov) {
         variant = VARIANT_DSPARK;
@@ -102,6 +252,17 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
 
+    std::string fitq_fmt;
+    if (ml.get_key("fitq.format", fitq_fmt, false) && fitq_fmt == "FITQ") {
+        is_fitq = true;
+        std::string manifest;
+        std::string tensor_map;
+        ml.get_key("fitq.manifest", manifest, true);
+        ml.get_key("fitq.tensor_map", tensor_map, true);
+        parse_dflash_fitq_meta(manifest, tensor_map, fitq_meta);
+        LLAMA_LOG_INFO("%s: loaded FITQ 2.0 metadata for %zu drafter linear tensors\n", __func__, fitq_meta.size());
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -131,7 +292,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     // drafts with per-layer context K/V (ctx_mix) have no shared fc
     const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
 
-    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+    if (is_fitq) {
+        fitq_fc = load_fitq_linear(LLM_TENSOR_FC, -1, "fc.weight", n_embd_inp, n_embd);
+    } else {
+        fc      = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+    }
     fc_norm         = create_tensor(tn(LLM_TENSOR_FC_NORM,         "weight"), { n_embd, (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED); // optional per-target-layer norm (before fc)
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
@@ -193,6 +358,36 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
 
 void llama_model_dflash::load_tensors_layers_base() {
     LLAMA_LOAD_LOCALS;
+
+    if (is_fitq) {
+        fitq_layers.resize(n_layer);
+        const int64_t n_q = n_embd_head_k * n_head;
+
+        for (int i = 0; i < n_layer; ++i) {
+            auto & layer = layers[i];
+            auto & fl    = fitq_layers[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+
+            layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, 0);
+            layer.attn_q_norm    = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM,    "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
+            layer.attn_k_norm    = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM,    "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED);
+            layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+            layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+            layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 }, TENSOR_NOT_REQUIRED);
+            layer.rope_freqs     = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head_k / 2 }, TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
+            layer.attn_sinks     = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), { n_head }, TENSOR_NOT_REQUIRED);
+            layer.ffn_norm       = create_tensor(tn(LLM_TENSOR_FFN_NORM,       "weight", i), { n_embd }, 0);
+
+            fl.wq       = load_fitq_linear(LLM_TENSOR_ATTN_Q,   i, p + "attn_q.weight",      n_embd, n_q);
+            fl.wk       = load_fitq_linear(LLM_TENSOR_ATTN_K,   i, p + "attn_k.weight",      n_embd, n_embd_k_gqa);
+            fl.wv       = load_fitq_linear(LLM_TENSOR_ATTN_V,   i, p + "attn_v.weight",      n_embd, n_embd_v_gqa);
+            fl.wo       = load_fitq_linear(LLM_TENSOR_ATTN_OUT, i, p + "attn_output.weight", n_q,    n_embd);
+            fl.ffn_gate = load_fitq_linear(LLM_TENSOR_FFN_GATE, i, p + "ffn_gate.weight",    n_embd, n_ff);
+            fl.ffn_down = load_fitq_linear(LLM_TENSOR_FFN_DOWN, i, p + "ffn_down.weight",    n_ff,   n_embd);
+            fl.ffn_up   = load_fitq_linear(LLM_TENSOR_FFN_UP,   i, p + "ffn_up.weight",      n_embd, n_ff);
+        }
+        return;
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -294,7 +489,10 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
         inp_target = g.build_norm(inp_target, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
         inp_target = ggml_reshape_2d(g.ctx0, inp_target, n_embd_inp, g.n_tokens);
     }
-    ggml_tensor * inp_g = g.build_lora_mm(model.fc, inp_target);
+    const auto & df = static_cast<const llama_model_dflash &>(model);
+    ggml_tensor * inp_g = df.is_fitq
+        ? llama_model_dflash::build_fitq_mm(g.ctx0, df.fitq_fc, inp_target)
+        : g.build_lora_mm(model.fc, inp_target);
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
@@ -416,15 +614,20 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
     ggml_tensor * inp_g = build_inject_inp(*this, model);
     cb(inp_g, "inp_g_embeddings", -1);
 
+    const auto & df = static_cast<const llama_model_dflash &>(model);
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
-        ggml_tensor * Kcur = build_lora_mm(layer.wk, inp_g);
+        ggml_tensor * Kcur = df.is_fitq
+            ? llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].wk, inp_g)
+            : build_lora_mm(layer.wk, inp_g);
         if (layer.wk_b) {
             Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
         }
-        const bool shared_kv = layer.wv == nullptr;
-        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g);
+        const bool shared_kv = df.is_fitq ? (df.fitq_layers[il].wv.streams == nullptr) : (layer.wv == nullptr);
+        ggml_tensor * Vcur = shared_kv ? Kcur
+            : (df.is_fitq ? llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].wv, inp_g)
+                          : build_lora_mm(layer.wv, inp_g));
         if (!shared_kv && layer.wv_b) {
             Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
         }
@@ -530,6 +733,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     }
     cb(inpL, "inp_noise_embd", -1);
 
+    const auto & df = static_cast<const llama_model_dflash &>(model);
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
@@ -537,22 +741,32 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         cb(noise_norm, "noise_norm", il);
 
         ggml_tensor * attn_dynamic = nullptr;
-        if (layer.dflash_attn_conv_proj) {
+        if (df.is_fitq && df.fitq_layers[il].attn_conv_proj.streams) {
+            attn_dynamic = llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].attn_conv_proj, noise_norm);
+            noise_norm = build_dflash2_conv(*this, noise_norm, attn_dynamic, layer.dflash_attn_conv_base, 0);
+            cb(noise_norm, "attn_conv_in", il);
+        } else if (layer.dflash_attn_conv_proj) {
             attn_dynamic = build_lora_mm(layer.dflash_attn_conv_proj, noise_norm);
             noise_norm = build_dflash2_conv(*this, noise_norm, attn_dynamic, layer.dflash_attn_conv_base, 0);
             cb(noise_norm, "attn_conv_in", il);
         }
 
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, noise_norm);
+        ggml_tensor * Qcur = df.is_fitq
+            ? llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].wq, noise_norm)
+            : build_lora_mm(layer.wq, noise_norm);
         if (layer.wq_b) {
             Qcur = ggml_add(ctx0, Qcur, layer.wq_b);
         }
-        ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm);
+        ggml_tensor * Kcur = df.is_fitq
+            ? llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].wk, noise_norm)
+            : build_lora_mm(layer.wk, noise_norm);
         if (layer.wk_b) {
             Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
         }
-        const bool shared_kv = layer.wv == nullptr;
-        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, noise_norm);
+        const bool shared_kv = df.is_fitq ? (df.fitq_layers[il].wv.streams == nullptr) : (layer.wv == nullptr);
+        ggml_tensor * Vcur = shared_kv ? Kcur
+            : (df.is_fitq ? llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].wv, noise_norm)
+                          : build_lora_mm(layer.wv, noise_norm));
         if (!shared_kv && layer.wv_b) {
             Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
         }
@@ -578,12 +792,17 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         cb(Vcur, "Vcur", il);
 
         // cache-aware, non-causal attention
-        ggml_tensor * wo   = layer.wqkv_gate ? nullptr : layer.wo;
-        ggml_tensor * wo_b = layer.wqkv_gate ? nullptr : layer.wo_b;
+        ggml_tensor * wo   = (layer.wqkv_gate || df.is_fitq) ? nullptr : layer.wo;
+        ggml_tensor * wo_b = (layer.wqkv_gate || df.is_fitq) ? nullptr : layer.wo_b;
         ggml_tensor * cur = use_iswa
             ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
             : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
-        if (layer.wqkv_gate) {
+        if (df.is_fitq) {
+            cur = llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].wo, cur);
+            if (layer.wo_b) {
+                cur = ggml_add(ctx0, cur, layer.wo_b);
+            }
+        } else if (layer.wqkv_gate) {
             ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
             cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
             gate = ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens);
@@ -617,18 +836,30 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         cb(cur, "ffn_norm", il);
 
         ggml_tensor * ffn_dynamic = nullptr;
-        if (layer.dflash_ffn_conv_proj) {
+        if (df.is_fitq && df.fitq_layers[il].ffn_conv_proj.streams) {
+            ffn_dynamic = llama_model_dflash::build_fitq_mm(ctx0, df.fitq_layers[il].ffn_conv_proj, cur);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
+            cb(cur, "ffn_conv_in", il);
+        } else if (layer.dflash_ffn_conv_proj) {
             ffn_dynamic = build_lora_mm(layer.dflash_ffn_conv_proj, cur);
             cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
             cb(cur, "ffn_conv_in", il);
         }
 
-        cur = build_ffn(cur,
-                layer.ffn_up,   NULL,
-                layer.ffn_gate, NULL,
-                layer.ffn_down, NULL,
-                NULL,
-                hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        if (df.is_fitq) {
+            const auto & fl = df.fitq_layers[il];
+            ggml_tensor * up   = llama_model_dflash::build_fitq_mm(ctx0, fl.ffn_up, cur);
+            ggml_tensor * gate = llama_model_dflash::build_fitq_mm(ctx0, fl.ffn_gate, cur);
+            cur = ggml_swiglu_split(ctx0, gate, up);
+            cur = llama_model_dflash::build_fitq_mm(ctx0, fl.ffn_down, cur);
+        } else {
+            cur = build_ffn(cur,
+                    layer.ffn_up,   NULL,
+                    layer.ffn_gate, NULL,
+                    layer.ffn_down, NULL,
+                    NULL,
+                    hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        }
         cb(cur, "ffn_out", il);
 
         if (ffn_dynamic) {
@@ -687,7 +918,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
-    if (model.dflash_selector_hidden) {
+    const auto & df = static_cast<const llama_model_dflash &>(model);
+    if (model.dflash_selector_hidden || (df.is_fitq && df.fitq_selector_hidden.streams)) {
         if (hparams.f_logit_scale != 0.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }

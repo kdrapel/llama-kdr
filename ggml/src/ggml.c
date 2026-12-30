@@ -6549,6 +6549,37 @@ struct ggml_tensor * ggml_fitq_get_rows(
     return result;
 }
 
+// ggml_fitq_get_rows_streams
+
+struct ggml_tensor * ggml_fitq_get_rows_streams(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * s_row,
+        struct ggml_tensor  * ids,
+        int32_t               code_id,
+        float                 unit) {
+    GGML_ASSERT(streams->type == GGML_TYPE_I32);
+    GGML_ASSERT(s_row->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(streams->ne[1] * 16 == s_row->ne[0]);
+
+    const int64_t K = streams->ne[2] * 16;
+    int64_t ne[GGML_MAX_DIMS] = { K, ids->ne[0], 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+
+    int32_t unit_bits = 0;
+    memcpy(&unit_bits, &unit, sizeof(unit_bits));
+    ggml_set_op_params_i32(result, 0, code_id);
+    ggml_set_op_params_i32(result, 1, unit_bits);
+
+    result->op     = GGML_OP_FITQ_GET_ROWS;
+    result->src[0] = streams;
+    result->src[1] = s_row;
+    result->src[2] = ids;
+
+    return result;
+}
+
 // ggml_cross_entropy_loss
 
 struct ggml_tensor * ggml_cross_entropy_loss(

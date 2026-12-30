@@ -14,9 +14,15 @@ void llama_model_dflash::load_tensors_dflash2() {
         throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
     }
 
-    dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
-    dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
-    dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+    if (is_fitq) {
+        fitq_selector_prev   = load_fitq_linear(LLM_TENSOR_DFLASH_SELECTOR_PREV,   -1, "selector_predecessor.weight", rank, n_vocab);
+        fitq_selector_next   = load_fitq_linear(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   -1, "selector_successor.weight",   rank, n_vocab);
+        fitq_selector_hidden = load_fitq_linear(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, -1, "selector_hidden.weight",      n_embd, rank);
+    } else {
+        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
+        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+        dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
+    }
 
     load_tensors_dflash2_conv();
 
@@ -40,13 +46,23 @@ void llama_model_dflash::load_tensors_dflash2_conv() {
     const int64_t groups = n_embd / hparams.dflash_conv_group_size;
     const int64_t projected = 2 * kernel * groups;
 
+    if (is_fitq) {
+        fitq_layers.resize(n_layer);
+    }
+
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
+        const std::string p = "blk." + std::to_string(i) + ".";
 
         layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
-        layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
         layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
-        layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
+        if (is_fitq) {
+            fitq_layers[i].attn_conv_proj = load_fitq_linear(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, i, p + "attn_conv_proj.weight", n_embd, projected);
+            fitq_layers[i].ffn_conv_proj  = load_fitq_linear(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  i, p + "ffn_conv_proj.weight",  n_embd, projected);
+        } else {
+            layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+            layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
+        }
     }
 }
 
@@ -138,7 +154,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    const auto & df = static_cast<const llama_model_dflash &>(model);
+    ggml_tensor * gate = df.is_fitq
+        ? llama_model_dflash::build_fitq_mm(ctx0, df.fitq_selector_hidden, res->t_embd)
+        : g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
@@ -158,11 +177,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
+        ggml_tensor * cand_flat = ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks);
         ggml_tensor * successor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks)),
+                df.is_fitq ? llama_model_dflash::build_fitq_get_rows(ctx0, df.fitq_selector_next, cand_flat)
+                           : ggml_get_rows(ctx0, model.dflash_selector_next, cand_flat),
                 rank, top_k, n_pos, n_blocks);
         ggml_tensor * predecessor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
+                df.is_fitq ? llama_model_dflash::build_fitq_get_rows(ctx0, df.fitq_selector_prev, pred_ids)
+                           : ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
                 rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);

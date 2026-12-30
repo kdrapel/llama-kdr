@@ -1736,6 +1736,48 @@ struct llama_model_dflash : public llama_model_base {
     variant_type  variant  = VARIANT_DFLASH;
     backbone_type backbone = BACKBONE_BASE;
 
+    struct fitq_linear_meta {
+        int32_t code_id = 0;
+        float   unit    = 0.0f;
+        int32_t rot_in  = 1;
+        int32_t rot_out = 1;
+    };
+
+    struct fitq_linear {
+        ggml_tensor * streams   = nullptr;
+        ggml_tensor * s_row     = nullptr;
+        ggml_tensor * in_signs  = nullptr;
+        ggml_tensor * out_signs = nullptr;
+        int32_t       code_id   = 0;
+        float         unit      = 0.0f;
+        int32_t       rot_in    = 1;
+        int32_t       rot_out   = 1;
+    };
+
+    struct fitq_layer {
+        fitq_linear wq;
+        fitq_linear wk;
+        fitq_linear wv;
+        fitq_linear wo;
+        fitq_linear attn_conv_proj;
+        fitq_linear ffn_gate;
+        fitq_linear ffn_up;
+        fitq_linear ffn_down;
+        fitq_linear ffn_conv_proj;
+    };
+
+    bool is_fitq = false;
+    std::unordered_map<std::string, fitq_linear_meta> fitq_meta;
+    fitq_linear fitq_fc;
+    fitq_linear fitq_selector_hidden;
+    fitq_linear fitq_selector_prev;
+    fitq_linear fitq_selector_next;
+    std::vector<fitq_layer> fitq_layers;
+
+    fitq_linear load_fitq_linear(enum llm_tensor t, int bid, const std::string & base, int64_t K, int64_t N);
+    static ggml_tensor * build_fitq_mm(ggml_context * ctx0, const fitq_linear & lin, ggml_tensor * x);
+    static ggml_tensor * build_fitq_get_rows(ggml_context * ctx0, const fitq_linear & lin, ggml_tensor * ids);
+
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);

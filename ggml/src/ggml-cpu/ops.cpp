@@ -13287,6 +13287,45 @@ void ggml_compute_forward_fitq_get_rows(
     const ggml_tensor * scales = dst->src[1];
     const ggml_tensor * ids    = dst->src[2];
 
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (q->type == GGML_TYPE_I32) {
+        const int32_t code_id   = ggml_get_op_params_i32(dst, 0);
+        const int32_t unit_bits = ggml_get_op_params_i32(dst, 1);
+        float unit = 0.0f;
+        memcpy(&unit, &unit_bits, sizeof(unit));
+
+        const struct ggml_fitq_code_info ci = ggml_fitq_get_code_info(code_id);
+        const int64_t W        = ci.W;
+        const int64_t ntN      = q->ne[1];
+        const int64_t ntK      = q->ne[2];
+        const int64_t K        = ntK * 16;
+        const int64_t n_tokens = ids->ne[0];
+
+        const uint32_t * wdata = (const uint32_t *) q->data;
+        const float    * sdata = (const float *) scales->data;
+        const int32_t  * idata = (const int32_t *) ids->data;
+        float          * ddata = (float *) dst->data;
+
+        uint8_t tile_q[256];
+        for (int64_t t = ith; t < n_tokens; t += nth) {
+            const int64_t r       = idata[t];
+            const int64_t ot      = r >> 4;
+            const int64_t r_local = r & 15;
+            const float   sc      = sdata[r] * unit;
+            for (int64_t it = 0; it < ntK; ++it) {
+                ggml_fitq_decode_tile_256(code_id, wdata + (it * ntN + ot) * W, tile_q);
+                const uint8_t * qr = tile_q + r_local * 16;
+                float         * dr = ddata + t * K + it * 16;
+                for (int col = 0; col < 16; ++col) {
+                    dr[col] = ((float) qr[col] - ci.centre) * sc;
+                }
+            }
+        }
+        return;
+    }
+
     const int64_t d        = q->ne[0];
     const int64_t n_tokens = ids->ne[0];
 
@@ -13294,9 +13333,6 @@ void ggml_compute_forward_fitq_get_rows(
     const ggml_fp16_t * sdata = (const ggml_fp16_t *) scales->data;
     const int32_t     * idata = (const int32_t *) ids->data;
     float             * ddata = (float *) dst->data;
-
-    const int ith = params->ith;
-    const int nth = params->nth;
 
     for (int64_t t = ith; t < n_tokens; t += nth) {
         const int64_t r = idata[t];

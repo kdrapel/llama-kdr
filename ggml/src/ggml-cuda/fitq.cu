@@ -2052,10 +2052,126 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     apply_out_hadamard();
 }
 
+static __global__ void fitq_get_rows_streams_kernel(
+        const uint32_t * streams,
+        const float    * s_row,
+        const int32_t  * ids,
+        float          * dst,
+        int64_t          ntN,
+        int64_t          ntK,
+        int64_t          K,
+        struct ggml_fitq_code_info c,
+        float            unit) {
+    const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+    const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
+
+    __shared__ uint32_t w_s[48];
+    __shared__ uint8_t  tile_q[256];
+
+    const int64_t tok     = (int64_t) blockIdx.x;
+    const int64_t it      = (int64_t) blockIdx.y;
+    const int     t       = threadIdx.x; // 0..63
+    const int64_t r       = (int64_t) ids[tok];
+    const int64_t ot      = r >> 4;
+    const int64_t r_local = r & 15;
+
+    const int n_steps = 256 / c.V;
+    const int wc      = (n_steps * c.kS_c + 31) / 32;
+    const int B       = n_steps * c.kS_c;
+    const int nq      = c.V / 4;
+    const uint64_t st_mask = (1ull << c.L) - 1ull;
+
+    const uint32_t * tile_w = streams + (it * ntN + ot) * c.W;
+    if (t < c.W) {
+        w_s[t] = tile_w[t];
+    }
+    __syncthreads();
+
+    if (t < n_steps) {
+        int start_bit = (t + 1) * c.kS_c - c.L;
+        if (start_bit < 0) start_bit += B;
+
+        uint32_t st = 0u;
+        if (start_bit + c.L <= B) {
+            const int wi = start_bit >> 5;
+            const int sh = start_bit & 31;
+            const uint64_t hi = (uint64_t) w_s[wi];
+            const uint64_t lo = (wi + 1 < wc) ? (uint64_t) w_s[wi + 1] : 0ull;
+            st = (uint32_t)(((hi << 32) | lo) >> (64 - sh - c.L)) & (uint32_t) st_mask;
+        } else {
+            for (int i = 0; i < c.L; ++i) {
+                int pos = start_bit + i;
+                if (pos >= B) pos -= B;
+                st = (st << 1) | (uint32_t) ggml_fitq_get_bit_msb(w_s, pos);
+            }
+        }
+
+        const uint32_t fw_t = fitq_extract_fine_step(w_s + wc, c.f_bits, t);
+        const int ph = t & 3;
+        const uint32_t A  = st * K0[ph];
+        const uint32_t Bw = st * K1[ph];
+
+        for (int q = 0; q < nq; ++q) {
+            uint32_t cw = 0u;
+            if (c.mode_id == 1) {
+                const uint32_t X = (q == 0) ? A : Bw;
+                cw = X - 15u * ((X >> 4) & 0x0F0F0F0Fu);
+            } else if (c.mode_id == 2) {
+                cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+            } else if (c.mode_id == 3) {
+                cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+            } else if (c.mode_id == 16) {
+                cw = (q == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+            } else if (c.mode_id == 17) {
+                const uint32_t S = A - ((A >> 1) & 0x55555555u);
+                cw = (S >> (2 * q)) & 0x03030303u;
+            } else if (c.mode_id == 19) {
+                cw = (A >> (2 * q)) & 0x03030303u;
+            }
+            for (int e = 0; e < 4; ++e) {
+                const int v = 4 * q + e;
+                const uint32_t cv = (cw >> (8 * e)) & 0xFFu;
+                const uint32_t fv = (c.f_bits > 0 && v < 4) ? ((fw_t >> (8 * v)) & 0xFFu) : 0u;
+                tile_q[t * c.V + v] = (uint8_t)((uint32_t) c.sc * cv + (uint32_t) c.delta * fv);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (t < 16) {
+        const float sc = unit * s_row[r];
+        dst[tok * K + it * 16 + t] = ((float) tile_q[r_local * 16 + t] - c.centre) * sc;
+    }
+}
+
 void ggml_cuda_op_fitq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q      = dst->src[0];
     const ggml_tensor * scales = dst->src[1];
     const ggml_tensor * ids    = dst->src[2];
+
+    if (q->type == GGML_TYPE_I32) {
+        const int32_t code_id   = ggml_get_op_params_i32(dst, 0);
+        const int32_t unit_bits = ggml_get_op_params_i32(dst, 1);
+        float unit = 0.0f;
+        memcpy(&unit, &unit_bits, sizeof(unit));
+
+        const struct ggml_fitq_code_info ci = ggml_fitq_get_code_info(code_id);
+        const int64_t ntN      = q->ne[1];
+        const int64_t ntK      = q->ne[2];
+        const int64_t K        = ntK * 16;
+        const int64_t n_tokens = ids->ne[0];
+
+        dim3 grid((uint32_t) n_tokens, (uint32_t) ntK, 1);
+        dim3 block(64, 1, 1);
+
+        fitq_get_rows_streams_kernel<<<grid, block, 0, ctx.stream()>>>(
+            (const uint32_t *) q->data,
+            (const float *) scales->data,
+            (const int32_t *) ids->data,
+            (float *) dst->data,
+            ntN, ntK, K, ci, unit);
+        return;
+    }
 
     const int64_t d        = q->ne[0];
     const int64_t n_tokens = ids->ne[0];
