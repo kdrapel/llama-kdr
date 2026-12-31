@@ -1665,6 +1665,421 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
     }
 }
 
+#if defined(GGML_USE_HIP)
+using fitq_i32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+using fitq_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
+static __device__ __forceinline__ fitq_i32x2_t fitq_decode_pair_gfx12(int lane, uint32_t w_lo, uint32_t w_hi) {
+    constexpr int B  = 64 * KS_C;
+    constexpr int WC = B / 32;
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+
+    const int r      = lane & 15;
+    const int c_half = lane >> 4;
+    const int t_a    = r * 4 + c_half * 2;
+    const int t_b    = t_a + 1;
+
+    const uint32_t k0_a = c_half ? 0x67BC822Du : 0xA4B0A0D3u;
+    const uint32_t k0_b = c_half ? 0xED744423u : 0x56A38BFBu;
+    const uint32_t k1_a = c_half ? 0x30541CA5u : 0xCA260199u;
+    const uint32_t k1_b = c_half ? 0x6764AA37u : 0xE0A3BAE7u;
+
+    uint32_t st_a, st_b;
+    if constexpr (KS_C == 8 && L_BITS == 32) {
+        int sb_a = (t_a + 1) * 8 - 32;
+        if (sb_a < 0) sb_a += 512;
+        const int wi   = sb_a >> 5;
+        const int wi_n = (wi + 1 < 16) ? (wi + 1) : 0;
+        const int rsh  = 32 - (sb_a & 31); // strictly 24 or 8
+        const uint32_t hi32 = ggml_cuda_shfl(w_lo, wi, 32);
+        const uint32_t lo32 = ggml_cuda_shfl(w_lo, wi_n, 32);
+        st_a = __builtin_amdgcn_alignbit(hi32, lo32, rsh);
+        st_b = (rsh == 24) ? __builtin_amdgcn_alignbit(hi32, lo32, 16) : lo32;
+    } else {
+        int sb_a = (t_a + 1) * KS_C - L_BITS;
+        if (sb_a < 0) sb_a += B;
+        const int wi_a   = sb_a >> 5;
+        const int wi_a_n = (wi_a + 1 < WC) ? (wi_a + 1) : 0;
+        const int rsh_a  = 64 - L_BITS - (sb_a & 31);
+        const uint32_t hi_a = ggml_cuda_shfl(w_lo, wi_a, 32);
+        const uint32_t lo_a = ggml_cuda_shfl(w_lo, wi_a_n, 32);
+        if constexpr (L_BITS == 32) {
+            st_a = (rsh_a == 32) ? hi_a : __builtin_amdgcn_alignbit(hi_a, lo_a, rsh_a);
+        } else {
+            st_a = (uint32_t)((((uint64_t) hi_a << 32) | (uint64_t) lo_a) >> rsh_a) & ((1u << L_BITS) - 1u);
+        }
+
+        int sb_b = (t_b + 1) * KS_C - L_BITS;
+        if (sb_b < 0) sb_b += B;
+        const int wi_b   = sb_b >> 5;
+        const int wi_b_n = (wi_b + 1 < WC) ? (wi_b + 1) : 0;
+        const int rsh_b  = 64 - L_BITS - (sb_b & 31);
+        const uint32_t hi_b = ggml_cuda_shfl(w_lo, wi_b, 32);
+        const uint32_t lo_b = ggml_cuda_shfl(w_lo, wi_b_n, 32);
+        if constexpr (L_BITS == 32) {
+            st_b = (rsh_b == 32) ? hi_b : __builtin_amdgcn_alignbit(hi_b, lo_b, rsh_b);
+        } else {
+            st_b = (uint32_t)((((uint64_t) hi_b << 32) | (uint64_t) lo_b) >> rsh_b) & ((1u << L_BITS) - 1u);
+        }
+    }
+
+    const uint32_t Aa = st_a * k0_a;
+    const uint32_t Ab = st_b * k0_b;
+    uint32_t cw_a = (Aa & 0x0F0F0F0Fu) + ((Aa >> 4) & 0x0F0F0F0Fu);
+    uint32_t cw_b = (Ab & 0x0F0F0F0Fu) + ((Ab >> 4) & 0x0F0F0F0Fu);
+    if constexpr (MODE_ID == 2) {
+        cw_a += (st_a * k1_a) & 0x0F0F0F0Fu;
+        cw_b += (st_b * k1_b) & 0x0F0F0F0Fu;
+    } else if constexpr (MODE_ID == 3) {
+        const uint32_t Ba = st_a * k1_a;
+        const uint32_t Bb = st_b * k1_b;
+        cw_a += (Ba & 0x0F0F0F0Fu) + ((Ba >> 4) & 0x0F0F0F0Fu);
+        cw_b += (Bb & 0x0F0F0F0Fu) + ((Bb >> 4) & 0x0F0F0F0Fu);
+    }
+
+    auto shfl_w = [&](int idx) -> uint32_t {
+        if constexpr (W_WORDS <= 32) {
+            return ggml_cuda_shfl(w_lo, idx, 32);
+        } else {
+            const uint32_t a = ggml_cuda_shfl(w_lo, idx & 31, 32);
+            const uint32_t b = ggml_cuda_shfl(w_hi, idx & 31, 32);
+            return (idx < 32) ? a : b;
+        }
+    };
+
+    uint32_t fw_a = 0u;
+    uint32_t fw_b = 0u;
+    if constexpr (F_BITS == 1) {
+        const uint32_t u = shfl_w(WC + (t_a >> 3));
+        const int s = t_a & 7;
+        fw_a = (u >> s) & 0x01010101u;
+        fw_b = (u >> (s + 1)) & 0x01010101u;
+    } else if constexpr (F_BITS == 2) {
+        const uint32_t u = shfl_w(WC + (t_a >> 2));
+        const int sh = 2 * (t_a & 3);
+        fw_a = (u >> sh) & 0x03030303u;
+        fw_b = (u >> (sh + 2)) & 0x03030303u;
+    } else if constexpr (F_BITS == 3) {
+        const int g = t_a >> 3;
+        const int s = t_a & 7; // always 0, 2, 4, or 6
+        const uint32_t u0 = shfl_w(WC + 3 * g + 0);
+        const uint32_t u1 = shfl_w(WC + 3 * g + 1);
+        const uint32_t u2 = shfl_w(WC + 3 * g + 2);
+        if (s == 0) {
+            fw_a = u0 & 0x07070707u;
+            fw_b = (u0 >> 3) & 0x07070707u;
+        } else if (s == 2) {
+            fw_a = u1 & 0x07070707u;
+            fw_b = (u1 >> 3) & 0x07070707u;
+        } else if (s == 4) {
+            fw_a = u2 & 0x07070707u;
+            fw_b = (u2 >> 3) & 0x07070707u;
+        } else {
+            fw_a = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+            fw_b = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+        }
+    } else if constexpr (F_BITS == 4) {
+        const uint32_t u = shfl_w(WC + (t_a >> 1));
+        fw_a = u & 0x0F0F0F0Fu;
+        fw_b = (u >> 4) & 0x0F0F0F0Fu;
+    }
+
+    uint32_t q_a = (uint32_t) SC * cw_a + (uint32_t) DELTA * fw_a;
+    uint32_t q_b = (uint32_t) SC * cw_b + (uint32_t) DELTA * fw_b;
+    if constexpr (SIGNED_SHIFT) {
+        q_a ^= 0x80808080u;
+        q_b ^= 0x80808080u;
+    }
+    return fitq_i32x2_t{ (int) q_a, (int) q_b };
+}
+
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int N_GRPS, int K_WARPS, int OT_PER_WARP, int BM, bool FUSE_HAD128>
+static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARPS <= 16) ? 2 : 1) fitq_mul_mat_v4_gfx12_small_m_wmma_kernel(
+        const uint32_t * __restrict__ streams,
+        const float    * __restrict__ s_row,
+        const int8_t   * __restrict__ a8,
+        const float    * __restrict__ scale_x,
+        const int32_t  * __restrict__ sum_a,
+        const uint32_t * __restrict__ out_signs,
+        float          * __restrict__ dst,
+        int64_t          ntN,
+        int64_t          ntK,
+        int64_t          N,
+        int64_t          K,
+        int64_t          a_stride,
+        int64_t          M,
+        float            centre,
+        float            unit,
+        float            inv_sqrt_128) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+    constexpr int OT_PER_BLOCK = N_GRPS * OT_PER_WARP;
+    const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
+
+    const int64_t ot0 = (int64_t) blockIdx.x * OT_PER_BLOCK;
+    const int64_t m0  = (int64_t) blockIdx.y * BM;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int grp     = (N_GRPS > 1) ? (warp_id / K_WARPS) : 0;
+    const int kw      = (N_GRPS > 1) ? (warp_id % K_WARPS) : warp_id;
+    const int lane_m  = lane & 15;
+    const int c_half  = lane >> 4;
+
+    fitq_i32x8_t acc[OT_PER_WARP];
+    #pragma unroll
+    for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+        acc[oi] = fitq_i32x8_t{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    }
+
+    const int64_t ot_grp = ot0 + grp * OT_PER_WARP;
+    const uint32_t * tile_w = streams + ((int64_t) kw * ntN + ot_grp) * W_WORDS;
+    const int64_t tile_stride = (int64_t) K_WARPS * ntN * W_WORDS;
+    const int64_t m_clamped = (m0 + lane_m < M) ? (m0 + lane_m) : (M - 1);
+    const int8_t * a8_p = a8 + m_clamped * a_stride + (int64_t) kw * 16 + c_half * 8;
+
+    for (int64_t it = kw; it < ntK; it += K_WARPS, tile_w += tile_stride, a8_p += K_WARPS * 16) {
+        const uint2 b2 = *(const uint2 *) a8_p;
+        const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+        uint32_t w_lo[OT_PER_WARP];
+        uint32_t w_hi[OT_PER_WARP];
+        #pragma unroll
+        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+            const uint32_t * tw = tile_w + oi * W_WORDS;
+            w_lo[oi] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+            w_hi[oi] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+        }
+        #pragma unroll
+        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+            const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo[oi], w_hi[oi]);
+            acc[oi] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, acc[oi], false);
+        }
+    }
+
+    __shared__ int32_t red[BM][OT_PER_BLOCK * 16][K_WARPS + 1];
+
+    if (lane_m < BM) {
+        #pragma unroll
+        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+            const int base_r = (grp * OT_PER_WARP + oi) * 16 + c_half * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                red[lane_m][base_r + l][kw] = acc[oi][l];
+            }
+        }
+    }
+    __syncthreads();
+
+    if constexpr (FUSE_HAD128) {
+        if (warp_id < BM) {
+            const int64_t m = m0 + warp_id;
+            if (m < M) {
+                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                const float   c_sub = centre_adj * (float) sa_m;
+                const float   sc_u  = sc_m * unit * inv_sqrt_128;
+
+                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                const int r0 = lane * 4;
+                #pragma unroll
+                for (int i = 0; i < K_WARPS; ++i) {
+                    s0 += red[warp_id][r0 + 0][i];
+                    s1 += red[warp_id][r0 + 1][i];
+                    s2 += red[warp_id][r0 + 2][i];
+                    s3 += red[warp_id][r0 + 3][i];
+                }
+                const int64_t g0 = ot0 * 16;
+                const float4 sr4 = ((const float4 *)(s_row + g0))[lane];
+                float4 v = make_float4(
+                    ((float) s0 - c_sub) * sc_u * sr4.x,
+                    ((float) s1 - c_sub) * sc_u * sr4.y,
+                    ((float) s2 - c_sub) * sc_u * sr4.z,
+                    ((float) s3 - c_sub) * sc_u * sr4.w);
+                v = fitq_hadamard_128_warp(v, lane, 1.0f);
+                const uint32_t sb4 = (out_signs[(g0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu;
+                if (sb4 & 1u) v.x = -v.x;
+                if (sb4 & 2u) v.y = -v.y;
+                if (sb4 & 4u) v.z = -v.z;
+                if (sb4 & 8u) v.w = -v.w;
+                ((float4 *)(dst + m * N + g0))[lane] = v;
+            }
+        }
+    } else {
+        constexpr int TOTAL_OUT = BM * OT_PER_BLOCK * 16;
+        constexpr int ROWS_PER_BLK = OT_PER_BLOCK * 16;
+        for (int idx = threadIdx.x; idx < TOTAL_OUT; idx += blockDim.x) {
+            const int b = idx / ROWS_PER_BLK;
+            const int r = idx % ROWS_PER_BLK;
+            const int64_t m = m0 + b;
+            if (m < M) {
+                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                const float   c_sub = centre_adj * (float) sa_m;
+                const float   sc_u  = sc_m * unit;
+                int32_t sum = 0;
+                #pragma unroll
+                for (int i = 0; i < K_WARPS; ++i) {
+                    sum += red[b][r][i];
+                }
+                const int64_t out_row = ot0 * 16 + r;
+                dst[m * N + out_row] = ((float) sum - c_sub) * sc_u * s_row[out_row];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(streams, s_row, a8, scale_x, sum_a, out_signs, dst, ntN, ntK, N, K, a_stride, M, centre, unit, inv_sqrt_128);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int BM, bool FUSE_HAD128>
+static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v4_gfx12_prefill_wmma_kernel(
+        const uint32_t * __restrict__ streams,
+        const float    * __restrict__ s_row,
+        const int8_t   * __restrict__ a8,
+        const float    * __restrict__ scale_x,
+        const int32_t  * __restrict__ sum_a,
+        const uint32_t * __restrict__ out_signs,
+        float          * __restrict__ dst,
+        int64_t          ntN,
+        int64_t          ntK,
+        int64_t          N,
+        int64_t          K,
+        int64_t          a_stride,
+        int64_t          M,
+        float            centre,
+        float            unit,
+        float            inv_sqrt_128) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    constexpr int NWARPS   = 8;
+    constexpr int NB_TILES = BM / 16;
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+    const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
+
+    // zero weight LDS: double-buffered activations only (2 KB for BM=64, 4 KB for BM=128)
+    __shared__ union {
+        uint2 as[2][BM][2];
+        float epi[16][132];
+    } smem;
+
+    const int lane     = threadIdx.x; // 0..31
+    const int warp_id  = threadIdx.y; // 0..7 (1 ot tile per warp = 128 rows total)
+    const int tid_flat = warp_id * 32 + lane;
+    const int lane_m   = lane & 15;
+    const int c_half   = lane >> 4;
+
+    const int64_t ot0 = (int64_t) blockIdx.x * 8;
+    const int64_t n0  = ot0 * 16;
+    const int64_t m0  = (int64_t) blockIdx.y * BM;
+
+    fitq_i32x8_t C[NB_TILES];
+    #pragma unroll
+    for (int j = 0; j < NB_TILES; ++j) {
+        C[j] = fitq_i32x8_t{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    }
+
+    const int64_t tile_it_stride = ntN * W_WORDS;
+    const uint32_t * tile_w = streams + (ot0 + warp_id) * W_WORDS;
+
+    const int a_row_l = tid_flat >> 1; // 0..127
+    const int a_col_l = tid_flat & 1;  // 0..1 (8 bytes each -> 16 bytes/row)
+    const int64_t a_gm = m0 + a_row_l;
+    const bool a_in    = (a_row_l < BM);
+    const bool a_valid = a_in && (a_gm < M);
+
+    uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tile_w[lane] : 0u) : tile_w[lane];
+    uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tile_w[lane + 32] : 0u;
+    if (a_in) {
+        smem.as[0][a_row_l][a_col_l] = a_valid ? ((const uint2 *)(a8 + a_gm * a_stride))[a_col_l] : make_uint2(0u, 0u);
+    }
+    __syncthreads();
+
+    for (int64_t it = 0; it < ntK; ++it) {
+        const int cur = (int)(it & 1);
+        const int nxt = cur ^ 1;
+
+        uint32_t w_lo_nxt = 0u;
+        uint32_t w_hi_nxt = 0u;
+        uint2 a_nxt = make_uint2(0u, 0u);
+        if (it + 1 < ntK) {
+            const uint32_t * tw_nxt = tile_w + (it + 1) * tile_it_stride;
+            w_lo_nxt = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_nxt[lane] : 0u) : tw_nxt[lane];
+            w_hi_nxt = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_nxt[lane + 32] : 0u;
+            if (a_valid) {
+                a_nxt = ((const uint2 *)(a8 + a_gm * a_stride + (it + 1) * 16))[a_col_l];
+            }
+        }
+
+        const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
+
+        #pragma unroll
+        for (int j = 0; j < NB_TILES; ++j) {
+            const uint2 b2 = smem.as[cur][j * 16 + lane_m][c_half];
+            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, C[j], false);
+        }
+
+        if (it + 1 < ntK) {
+            if (a_in) {
+                smem.as[nxt][a_row_l][a_col_l] = a_nxt;
+            }
+            w_lo = w_lo_nxt;
+            w_hi = w_hi_nxt;
+        }
+        __syncthreads();
+    }
+
+    const float u_scale = FUSE_HAD128 ? (unit * inv_sqrt_128) : unit;
+    const float4 sr4 = ((const float4 *)(s_row + n0))[lane];
+    const float4 sr4_s = make_float4(sr4.x * u_scale, sr4.y * u_scale, sr4.z * u_scale, sr4.w * u_scale);
+    const uint32_t sb4 = FUSE_HAD128 ? ((out_signs[(n0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu) : 0u;
+
+    for (int j = 0; j < NB_TILES; ++j) {
+        const int mc = j * 16;
+        if (m0 + mc >= M) {
+            break;
+        }
+        if (m0 + mc + lane_m < M) {
+            const int r_base = warp_id * 16 + c_half * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                smem.epi[lane_m][r_base + l] = (float) C[j][l];
+            }
+        }
+        __syncthreads();
+
+        for (int dr = warp_id; dr < 16; dr += NWARPS) {
+            const int64_t m = m0 + mc + dr;
+            if (m < M) {
+                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                const float   c_sub = centre_adj * (float) sa_m;
+                float4 v = ((const float4 *)&smem.epi[dr][0])[lane];
+                v.x = (v.x - c_sub) * sc_m * sr4_s.x;
+                v.y = (v.y - c_sub) * sc_m * sr4_s.y;
+                v.z = (v.z - c_sub) * sc_m * sr4_s.z;
+                v.w = (v.w - c_sub) * sc_m * sr4_s.w;
+                if constexpr (FUSE_HAD128) {
+                    v = fitq_hadamard_128_warp(v, lane, 1.0f);
+                    if (sb4 & 1u) v.x = -v.x;
+                    if (sb4 & 2u) v.y = -v.y;
+                    if (sb4 & 4u) v.z = -v.z;
+                    if (sb4 & 8u) v.w = -v.w;
+                }
+                ((float4 *)(dst + m * N + n0))[lane] = v;
+            }
+        }
+        if (j + 1 < NB_TILES && m0 + mc + 16 < M) {
+            __syncthreads();
+        }
+    }
+#else
+    GGML_UNUSED_VARS(streams, s_row, a8, scale_x, sum_a, out_signs, dst, ntN, ntK, N, K, a_stride, M, centre, unit, inv_sqrt_128);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif // defined(GGML_USE_HIP)
+
 void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * streams   = dst->src[0];
     const ggml_tensor * s_row     = dst->src[1];
@@ -1712,6 +2127,125 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     // Prefill path: fused zero-LDS dequant + portable INT8 MMA (Tensor Cores / WMMA) + fused Hadamard epilogue
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+#if defined(GGML_USE_HIP)
+    // Native gfx1200 (RDNA4) zero-LDS register-direct WMMA paths
+    if (ci.V == 4 && M >= 2 && (K % 128 == 0) && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc))) {
+        const bool can_gfx12_prefill = (M >= 17 && (ntN % 8 == 0));
+        const bool can_gfx12_small_m = (M <= 16 && ((ntN % 4 == 0) || ntN < 64));
+        if (can_gfx12_prefill || can_gfx12_small_m) {
+            ggml_cuda_pool_alloc<int8_t>  a8_alloc(ctx.pool());
+            ggml_cuda_pool_alloc<float>   sc_alloc(ctx.pool());
+            ggml_cuda_pool_alloc<int32_t> sa_alloc(ctx.pool());
+            const int8_t  * a8_ptr = x_i8;
+            const float   * sc_ptr = nullptr;
+            const int32_t * sa_ptr = nullptr;
+
+            if (!x_is_i8) {
+                a8_alloc.alloc((size_t)(K * M));
+                sc_alloc.alloc((size_t) M);
+                sa_alloc.alloc((size_t) M);
+                fitq_quantize_a8_token_kernel<256><<<(uint32_t) M, 256, 0, ctx.stream()>>>(
+                    x_ptr, a8_alloc.get(), sc_alloc.get(), sa_alloc.get(), K);
+                a8_ptr = a8_alloc.get();
+                sc_ptr = sc_alloc.get();
+                sa_ptr = sa_alloc.get();
+            }
+
+            const float inv_sqrt_128 = 1.0f / sqrtf(128.0f);
+            const bool fuse_had128 = (os_ptr != nullptr && rot_out == 128 && ntN >= 64 && (ntN % 8 == 0));
+
+            auto launch_gfx12_prefill = [&](auto tag, auto bm_tag, auto had_tag) {
+                constexpr int  CID = decltype(tag)::value;
+                constexpr int  BM  = decltype(bm_tag)::value;
+                constexpr bool HAD = decltype(had_tag)::value;
+                dim3 grid((uint32_t)(ntN / 8), (uint32_t)((M + BM - 1) / BM), 1);
+                dim3 block(32, 8, 1);
+                if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<1, 32,  7, 0, 1, 0, 14, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<2, 32,  8, 0, 1, 0, 16, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<2, 32, 10, 0, 1, 0, 20, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<1, 32,  8, 1, 1, 8, 24, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<1, 24,  6, 2, 1, 4, 28, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<2, 32,  8, 2, 1, 4, 32, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<2, 32, 10, 2, 1, 4, 36, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<2, 32,  8, 3, 4, 7, 40, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<2, 24,  6, 4, 3, 4, 44, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_mul_mat_v4_gfx12_prefill_wmma_kernel<3, 32,  8, 4, 3, 4, 48, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (!HAD) {
+                    apply_out_hadamard();
+                }
+            };
+
+            auto launch_gfx12_small = [&](auto tag, auto ng_tag, auto kw_tag, auto otp_tag, auto bm_tag, auto had_tag) {
+                constexpr int  CID = decltype(tag)::value;
+                constexpr int  NG  = decltype(ng_tag)::value;
+                constexpr int  KW  = decltype(kw_tag)::value;
+                constexpr int  OTP = decltype(otp_tag)::value;
+                constexpr int  BM  = decltype(bm_tag)::value;
+                constexpr bool HAD = decltype(had_tag)::value;
+                dim3 grid((uint32_t)(ntN / (NG * OTP)), (uint32_t)((M + BM - 1) / BM), 1);
+                dim3 block((uint32_t)(NG * KW * 32), 1, 1);
+                if constexpr (CID == GGML_FITQ_CODE_FQ1P75) fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<1, 32,  7, 0, 1, 0, 14, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ2)    fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<2, 32,  8, 0, 1, 0, 16, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ2P5)  fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<2, 32, 10, 0, 1, 0, 20, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ3)    fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<1, 32,  8, 1, 1, 8, 24, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ3P5)  fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<1, 24,  6, 2, 1, 4, 28, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ4)    fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<2, 32,  8, 2, 1, 4, 32, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ4P5)  fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<2, 32, 10, 2, 1, 4, 36, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ5)    fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<2, 32,  8, 3, 4, 7, 40, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ5P5)  fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<2, 24,  6, 4, 3, 4, 44, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (CID == GGML_FITQ_CODE_FQ6)    fitq_mul_mat_v4_gfx12_small_m_wmma_kernel<3, 32,  8, 4, 3, 4, 48, NG, KW, OTP, BM, HAD><<<grid, block, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, os_ptr, d_ptr, ntN, ntK, N, K, a_stride, M, ci.centre, unit, inv_sqrt_128);
+                if constexpr (!HAD) {
+                    apply_out_hadamard();
+                }
+            };
+
+            auto launch_gfx12 = [&](auto tag) {
+                if (can_gfx12_prefill) {
+                    if (M >= 96) {
+                        if (fuse_had128) launch_gfx12_prefill(tag, std::integral_constant<int, 128>{}, std::true_type{});
+                        else             launch_gfx12_prefill(tag, std::integral_constant<int, 128>{}, std::false_type{});
+                    } else {
+                        if (fuse_had128) launch_gfx12_prefill(tag, std::integral_constant<int,  64>{}, std::true_type{});
+                        else             launch_gfx12_prefill(tag, std::integral_constant<int,  64>{}, std::false_type{});
+                    }
+                } else {
+                    if (M <= 8) {
+                        if (fuse_had128) {
+                            if (ntN <= 256) launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
+                            else            launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
+                        } else if (ntN >= 64 && (ntN % 4 == 0)) {
+                            launch_gfx12_small(tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::false_type{});
+                        } else {
+                            launch_gfx12_small(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, std::false_type{});
+                        }
+                    } else {
+                        if (fuse_had128) {
+                            launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 16>{}, std::true_type{});
+                        } else if (ntN >= 64 && (ntN % 4 == 0)) {
+                            launch_gfx12_small(tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 16>{}, std::false_type{});
+                        } else {
+                            launch_gfx12_small(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::false_type{});
+                        }
+                    }
+                }
+            };
+
+            switch (code_id) {
+                case GGML_FITQ_CODE_FQ1P75: launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ1P75>{}); return;
+                case GGML_FITQ_CODE_FQ2:    launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ2>{});    return;
+                case GGML_FITQ_CODE_FQ2P5:  launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ2P5>{});  return;
+                case GGML_FITQ_CODE_FQ3:    launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ3>{});    return;
+                case GGML_FITQ_CODE_FQ3P5:  launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ3P5>{});  return;
+                case GGML_FITQ_CODE_FQ4:    launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ4>{});    return;
+                case GGML_FITQ_CODE_FQ4P5:  launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ4P5>{});  return;
+                case GGML_FITQ_CODE_FQ5:    launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ5>{});    return;
+                case GGML_FITQ_CODE_FQ5P5:  launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ5P5>{});  return;
+                case GGML_FITQ_CODE_FQ6:    launch_gfx12(std::integral_constant<int, GGML_FITQ_CODE_FQ6>{});    return;
+                default: break;
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
     if (ci.V == 4 && M >= 9 && (ntN % 8 == 0 || M <= 16) && (K % 128 == 0) && (turing_mma_available(cc) || amd_wmma_available(cc))) {
         ggml_cuda_pool_alloc<int8_t>  a8_alloc(ctx.pool());
         ggml_cuda_pool_alloc<float>   sc_alloc(ctx.pool());
