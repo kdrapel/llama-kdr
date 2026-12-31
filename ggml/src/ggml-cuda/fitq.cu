@@ -1978,7 +1978,7 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
 }
 
 template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int BM, bool FUSE_HAD128>
-static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v4_gfx12_prefill_wmma_kernel(
+static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v4_gfx12_prefill_wmma_kernel(
         const uint32_t * __restrict__ streams,
         const float    * __restrict__ s_row,
         const int8_t   * __restrict__ a8,
@@ -2046,28 +2046,24 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
     const bool a_in    = (a_row_l < BM);
     const bool a_valid = a_in && (a_gm < M);
 
-    uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tile_w[lane] : 0u) : tile_w[lane];
-    uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tile_w[lane + 32] : 0u;
+    const uint32_t * tw_p = tile_w;
+    const int8_t * a8_row = a8 + a_gm * a_stride;
+    uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
+    uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
     if (a_in) {
-        smem.as[0][a_row_l][a_col_w] = a_valid ? ((const uint2 *)(a8 + a_gm * a_stride))[a_col_l] : make_uint2(0u, 0u);
+        smem.as[0][a_row_l][a_col_w] = a_valid ? ((const uint2 *) a8_row)[a_col_l] : make_uint2(0u, 0u);
     }
     __syncthreads();
 
-    for (int64_t it = 0; it < ntK; ++it) {
+    for (int64_t it = 0; it < ntK - 1; ++it) {
         const int cur = (int)(it & 1);
         const int nxt = cur ^ 1;
 
-        uint32_t w_lo_nxt = 0u;
-        uint32_t w_hi_nxt = 0u;
-        uint2 a_nxt = make_uint2(0u, 0u);
-        if (it + 1 < ntK) {
-            const uint32_t * tw_nxt = tile_w + (it + 1) * tile_it_stride;
-            w_lo_nxt = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_nxt[lane] : 0u) : tw_nxt[lane];
-            w_hi_nxt = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_nxt[lane + 32] : 0u;
-            if (a_valid) {
-                a_nxt = ((const uint2 *)(a8 + a_gm * a_stride + (it + 1) * 16))[a_col_l];
-            }
-        }
+        tw_p += tile_it_stride;
+        a8_row += 16;
+        const uint32_t w_lo_nxt = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
+        const uint32_t w_hi_nxt = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
+        const uint2 a_nxt = a_valid ? ((const uint2 *) a8_row)[a_col_l] : make_uint2(0u, 0u);
 
         const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
 
@@ -2078,20 +2074,27 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
             C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, C[j], false);
         }
 
-        if (it + 1 < ntK) {
-            if (a_in) {
-                smem.as[nxt][a_row_l][a_col_w] = a_nxt;
-            }
-            w_lo = w_lo_nxt;
-            w_hi = w_hi_nxt;
+        if (a_in) {
+            smem.as[nxt][a_row_l][a_col_w] = a_nxt;
+        }
+        w_lo = w_lo_nxt;
+        w_hi = w_hi_nxt;
+        __syncthreads();
+    }
+
+    {
+        const int cur = (int)((ntK - 1) & 1);
+        const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
+        #pragma unroll
+        for (int j = 0; j < NB_TILES; ++j) {
+            const uint2 b2 = smem.as[cur][j * 16 + lane_m][a_col_r];
+            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, C[j], false);
         }
         __syncthreads();
     }
 
     const float u_scale = FUSE_HAD128 ? (unit * inv_sqrt_128) : unit;
-    const float4 sr4 = ((const float4 *)(s_row + n0))[lane];
-    const float4 sr4_s = make_float4(sr4.x * u_scale, sr4.y * u_scale, sr4.z * u_scale, sr4.w * u_scale);
-    const uint32_t sb4 = FUSE_HAD128 ? ((out_signs[(n0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu) : 0u;
 
     for (int j = 0; j < NB_TILES; ++j) {
         const int mc = j * 16;
@@ -2113,12 +2116,14 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
                 const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
                 const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
                 const float   c_sub = centre_adj * (float) sa_m;
+                const float4 sr4 = ((const float4 *)(s_row + n0))[lane];
                 float4 v = ((const float4 *)&smem.epi[dr][0])[lane];
-                v.x = (v.x - c_sub) * sc_m * sr4_s.x;
-                v.y = (v.y - c_sub) * sc_m * sr4_s.y;
-                v.z = (v.z - c_sub) * sc_m * sr4_s.z;
-                v.w = (v.w - c_sub) * sc_m * sr4_s.w;
+                v.x = (v.x - c_sub) * sc_m * (sr4.x * u_scale);
+                v.y = (v.y - c_sub) * sc_m * (sr4.y * u_scale);
+                v.z = (v.z - c_sub) * sc_m * (sr4.z * u_scale);
+                v.w = (v.w - c_sub) * sc_m * (sr4.w * u_scale);
                 if constexpr (FUSE_HAD128) {
+                    const uint32_t sb4 = (out_signs[(n0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu;
                     v = fitq_hadamard_128_warp(v, lane, 1.0f);
                     if (sb4 & 1u) v.x = -v.x;
                     if (sb4 & 2u) v.y = -v.y;
@@ -2272,7 +2277,9 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                         if (fuse_had128) {
                             if (ntN <= 256) launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
                             else            launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
-                        } else if (ntN >= 64 && (ntN % 4 == 0)) {
+                        } else if (ntN >= 64 && ntN <= 256 && (ntN % 2 == 0)) {
+                            launch_gfx12_small(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::false_type{});
+                        } else if (ntN > 256 && (ntN % 4 == 0)) {
                             launch_gfx12_small(tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::false_type{});
                         } else {
                             launch_gfx12_small(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, std::false_type{});
