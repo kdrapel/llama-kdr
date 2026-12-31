@@ -2128,9 +2128,25 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
     const int a_row_l = tid_flat >> 1; // 0..127
     const int a_col_l = tid_flat & 1;  // 0..1 (selects k_sub = 0 or 1, 16 bytes each)
     const int a_sw    = (a_row_l >> 3) & 1;
-    const int64_t a_gm = m0 + a_row_l;
-    const bool a_in    = (a_row_l < BM);
-    const bool a_valid = (BM == 128) ? (a_gm < M) : (a_in && (a_gm < M));
+    const int64_t a_gm_raw = m0 + a_row_l;
+    const int64_t a_gm     = (a_gm_raw < M) ? a_gm_raw : (M - 1);
+    const bool a_in        = (a_row_l < BM);
+
+    auto load_w = [&](const uint32_t * p, uint32_t & lo, uint32_t & hi) {
+        if constexpr (W_WORDS == 16) {
+            lo = p[lane & 15];
+            hi = 0u;
+        } else if constexpr (W_WORDS == 32) {
+            lo = p[lane];
+            hi = 0u;
+        } else if constexpr (W_WORDS < 32) {
+            lo = p[(lane < W_WORDS) ? lane : 0];
+            hi = 0u;
+        } else {
+            lo = p[lane];
+            hi = p[(lane + 32 < W_WORDS) ? (lane + 32) : 0];
+        }
+    };
 
     auto store_a4 = [&](int buf, uint4 v4) {
         if constexpr (BM == 128) {
@@ -2144,9 +2160,9 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
 
     const uint32_t * tw_p = tile_w;
     const int8_t * a8_row = a8 + a_gm * a_stride;
-    uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
-    uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
-    const uint4 a_init = a_valid ? ((const uint4 *) a8_row)[a_col_l] : make_uint4(0u, 0u, 0u, 0u);
+    uint32_t w_lo, w_hi;
+    load_w(tw_p, w_lo, w_hi);
+    const uint4 a_init = ((const uint4 *) a8_row)[a_col_l];
     store_a4(0, a_init);
     __syncthreads();
 
@@ -2156,9 +2172,9 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
 
         tw_p += tile_it_stride;
         a8_row += 32;
-        const uint4 a_nxt = a_valid ? ((const uint4 *) a8_row)[a_col_l] : make_uint4(0u, 0u, 0u, 0u);
-        const uint32_t w1_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
-        const uint32_t w1_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
+        const uint4 a_nxt = ((const uint4 *) a8_row)[a_col_l];
+        uint32_t w1_lo, w1_hi;
+        load_w(tw_p, w1_lo, w1_hi);
 
         const fitq_i32x2_t a0_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
         #pragma unroll
@@ -2169,8 +2185,7 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
         }
 
         tw_p += tile_it_stride;
-        w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
-        w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
+        load_w(tw_p, w_lo, w_hi);
 
         const fitq_i32x2_t a1_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w1_lo, w1_hi);
         #pragma unroll
@@ -2187,8 +2202,8 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
     {
         const int cur = (int)(((ntK - 2) >> 1) & 1);
         tw_p += tile_it_stride;
-        const uint32_t w1_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
-        const uint32_t w1_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
+        uint32_t w1_lo, w1_hi;
+        load_w(tw_p, w1_lo, w1_hi);
 
         const fitq_i32x2_t a0_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
         #pragma unroll
