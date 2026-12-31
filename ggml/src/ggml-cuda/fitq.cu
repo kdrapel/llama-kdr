@@ -504,6 +504,7 @@ void ggml_cuda_op_fitq_hadamard(ggml_backend_cuda_context & ctx, ggml_tensor * d
             if (nb <= 32)       fitq_hadamard_a8_128_reg_kernel<1024, 1><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
             else if (nb <= 64)  fitq_hadamard_a8_128_reg_kernel<1024, 2><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
             else if (nb <= 160) fitq_hadamard_a8_128_reg_kernel<1024, 5><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
+            else if (nb <= 288) fitq_hadamard_a8_128_reg_kernel<1024, 9><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
             else                fitq_hadamard_a8_128_2pass_kernel<1024><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
         } else {
             if (nb <= 32)       fitq_hadamard_a8_128_reg_kernel<256,  4><<<(uint32_t) m, 256, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
@@ -594,11 +595,23 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
         constexpr bool IS_T1 = decltype(is_t1_tag)::value;
         const uint32_t hi32 = ggml_cuda_shfl(w_lo, wi, 32);
         const uint32_t lo32 = ggml_cuda_shfl(w_lo, wi_next, 32);
+#if defined(GGML_USE_HIP)
+        uint32_t st;
+        if constexpr (L_BITS == 32) {
+            st = (rsh == 32) ? hi32 : __builtin_amdgcn_alignbit(hi32, lo32, rsh);
+        } else if constexpr (L_BITS == 24) {
+            st = ((rsh >= 32) ? (hi32 >> (rsh - 32)) : __builtin_amdgcn_alignbit(hi32, lo32, rsh)) & 0xFFFFFFu;
+        } else {
+            const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
+            st = (uint32_t)(pair >> rsh) & ((1u << L_BITS) - 1u);
+        }
+#else
         const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
         uint32_t st = (uint32_t)(pair >> rsh);
         if constexpr (L_BITS < 32) {
             st &= (1u << L_BITS) - 1u;
         }
+#endif
 
         const uint32_t A = st * k0;
         uint32_t cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
@@ -1180,11 +1193,23 @@ static __global__ void __launch_bounds__(32 * NWARPS, (BM == 16) ? 4 : 2) fitq_m
         constexpr bool IS_T1 = decltype(is_t1_tag)::value;
         const uint32_t hi32 = ggml_cuda_shfl(w_lo, wi, 32);
         const uint32_t lo32 = ggml_cuda_shfl(w_lo, wi_next, 32);
+#if defined(GGML_USE_HIP)
+        uint32_t st;
+        if constexpr (L_BITS == 32) {
+            st = (rsh == 32) ? hi32 : __builtin_amdgcn_alignbit(hi32, lo32, rsh);
+        } else if constexpr (L_BITS == 24) {
+            st = ((rsh >= 32) ? (hi32 >> (rsh - 32)) : __builtin_amdgcn_alignbit(hi32, lo32, rsh)) & 0xFFFFFFu;
+        } else {
+            const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
+            st = (uint32_t)(pair >> rsh) & ((1u << L_BITS) - 1u);
+        }
+#else
         const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
         uint32_t st = (uint32_t)(pair >> rsh);
         if constexpr (L_BITS < 32) {
             st &= (1u << L_BITS) - 1u;
         }
+#endif
 
         const uint32_t A = st * k0_c;
         uint32_t cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
@@ -1503,11 +1528,23 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
         constexpr bool IS_T1 = decltype(is_t1_tag)::value;
         const uint32_t hi32 = ggml_cuda_shfl(w_lo, wi, 32);
         const uint32_t lo32 = ggml_cuda_shfl(w_lo, wi_next, 32);
+#if defined(GGML_USE_HIP)
+        uint32_t st;
+        if constexpr (L_BITS == 32) {
+            st = (rsh == 32) ? hi32 : __builtin_amdgcn_alignbit(hi32, lo32, rsh);
+        } else if constexpr (L_BITS == 24) {
+            st = ((rsh >= 32) ? (hi32 >> (rsh - 32)) : __builtin_amdgcn_alignbit(hi32, lo32, rsh)) & 0xFFFFFFu;
+        } else {
+            const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
+            st = (uint32_t)(pair >> rsh) & ((1u << L_BITS) - 1u);
+        }
+#else
         const uint64_t pair = ((uint64_t) hi32 << 32) | (uint64_t) lo32;
         uint32_t st = (uint32_t)(pair >> rsh);
         if constexpr (L_BITS < 32) {
             st &= (1u << L_BITS) - 1u;
         }
+#endif
 
         const uint32_t A = st * k0;
         uint32_t cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
@@ -1584,15 +1621,45 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
     const int64_t tile_stride = (int64_t) K_WARPS * ntN * W_WORDS;
     const int8_t * a8_p = a8 + (int64_t) kw * 16 + col;
 
+    auto load_tiles = [&](const uint32_t * tw_base, uint32_t (&wl)[OT_PER_WARP], uint32_t (&wh)[OT_PER_WARP]) {
+        if constexpr (OT_PER_WARP == 2 && W_WORDS == 16) {
+            const uint32_t wb = tw_base[lane];
+            wl[0] = wb;
+            wl[1] = ggml_cuda_shfl_xor(wb, 16, 32);
+            wh[0] = 0u;
+            wh[1] = 0u;
+        } else if constexpr (OT_PER_WARP == 2 && W_WORDS < 16) {
+            const uint32_t wb = (lane < 2 * W_WORDS) ? tw_base[lane] : 0u;
+            wl[0] = wb;
+            wl[1] = ggml_cuda_shfl(wb, (lane + W_WORDS) & 31, 32);
+            wh[0] = 0u;
+            wh[1] = 0u;
+        } else {
+            #pragma unroll
+            for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+                const uint32_t * tw = tw_base + oi * W_WORDS;
+                wl[oi] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+                wh[oi] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+            }
+        }
+    };
+
+    int32_t a_packed = 0;
+    uint32_t w_lo[OT_PER_WARP];
+    uint32_t w_hi[OT_PER_WARP];
+    if (kw < ntK) {
+        a_packed = *(const int32_t *) a8_p;
+        load_tiles(tile_w, w_lo, w_hi);
+    }
+
     for (int64_t it = kw; it < ntK; it += K_WARPS, tile_w += tile_stride, a8_p += K_WARPS * 16) {
-        const int32_t a_packed = *(const int32_t *) a8_p;
-        uint32_t w_lo[OT_PER_WARP];
-        uint32_t w_hi[OT_PER_WARP];
-        #pragma unroll
-        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
-            const uint32_t * tw = tile_w + oi * W_WORDS;
-            w_lo[oi] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
-            w_hi[oi] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+        const bool has_nxt = (it + K_WARPS < ntK);
+        int32_t a_packed_nxt = 0;
+        uint32_t w_lo_nxt[OT_PER_WARP];
+        uint32_t w_hi_nxt[OT_PER_WARP];
+        if (has_nxt) {
+            a_packed_nxt = *(const int32_t *)(a8_p + K_WARPS * 16);
+            load_tiles(tile_w + tile_stride, w_lo_nxt, w_hi_nxt);
         }
         #pragma unroll
         for (int oi = 0; oi < OT_PER_WARP; ++oi) {
@@ -1600,6 +1667,14 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
             const uint32_t q1 = decode_step(std::true_type{},  w_lo[oi], w_hi[oi], t1, wi1, wi1_next, rsh1);
             acc0[oi] = ggml_cuda_dp4a((int32_t) q0, a_packed, acc0[oi]);
             acc1[oi] = ggml_cuda_dp4a((int32_t) q1, a_packed, acc1[oi]);
+        }
+        if (has_nxt) {
+            a_packed = a_packed_nxt;
+            #pragma unroll
+            for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+                w_lo[oi] = w_lo_nxt[oi];
+                w_hi[oi] = w_hi_nxt[oi];
+            }
         }
     }
 
@@ -2288,9 +2363,9 @@ void ggml_cuda_op_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                         if (fuse_had128) {
                             if (ntN <= 256) launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
                             else            launch_gfx12_small(tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::true_type{});
-                        } else if (ntN >= 64 && ntN <= 256 && (ntN % 2 == 0)) {
+                        } else if (ntN >= 64 && ntN <= 512 && (ntN % 2 == 0)) {
                             launch_gfx12_small(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::false_type{});
-                        } else if (ntN > 256 && (ntN % 4 == 0)) {
+                        } else if (ntN > 512 && (ntN % 4 == 0)) {
                             launch_gfx12_small(tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{}, std::false_type{});
                         } else {
                             launch_gfx12_small(tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, std::false_type{});
@@ -2756,6 +2831,47 @@ static __global__ void fitq_get_rows_streams_kernel(
     }
 }
 
+#if defined(GGML_USE_HIP)
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
+static __global__ void __launch_bounds__(32) fitq_get_rows_streams_v4_gfx12_kernel(
+        const uint32_t * __restrict__ streams,
+        const float    * __restrict__ s_row,
+        const int32_t  * __restrict__ ids,
+        float          * __restrict__ dst,
+        int64_t          ntN,
+        int64_t          K,
+        float            centre,
+        float            unit) {
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+    const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
+    const int64_t tok     = (int64_t) blockIdx.x;
+    const int64_t it      = (int64_t) blockIdx.y;
+    const int     lane    = threadIdx.x; // 0..31
+    const int64_t r       = (int64_t) ids[tok];
+    const int64_t ot      = r >> 4;
+    const int     r_local = (int)(r & 15);
+
+    const uint32_t * tw = streams + (it * ntN + ot) * W_WORDS;
+    const uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+    const uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+    const fitq_i32x2_t q_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
+
+    if ((lane & 15) == r_local) {
+        const int c_half = lane >> 4;
+        const float sc = unit * s_row[r];
+        const uint32_t qa = (uint32_t) q_vec[0];
+        const uint32_t qb = (uint32_t) q_vec[1];
+        auto to_f = [&](uint32_t w, int sh) -> float {
+            const float qv = SIGNED_SHIFT ? (float)(int8_t)((w >> sh) & 0xFFu) : (float)(uint8_t)((w >> sh) & 0xFFu);
+            return (qv - centre_adj) * sc;
+        };
+        float4 * d4 = (float4 *)(dst + tok * K + it * 16 + c_half * 8);
+        d4[0] = make_float4(to_f(qa, 0), to_f(qa, 8), to_f(qa, 16), to_f(qa, 24));
+        d4[1] = make_float4(to_f(qb, 0), to_f(qb, 8), to_f(qb, 16), to_f(qb, 24));
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 void ggml_cuda_op_fitq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q      = dst->src[0];
     const ggml_tensor * scales = dst->src[1];
@@ -2774,6 +2890,30 @@ void ggml_cuda_op_fitq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * d
         const int64_t n_tokens = ids->ne[0];
 
         dim3 grid((uint32_t) n_tokens, (uint32_t) ntK, 1);
+
+#if defined(GGML_USE_HIP)
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ci.V == 4 && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc))) {
+            const uint32_t * w_ptr = (const uint32_t *) q->data;
+            const float    * s_ptr = (const float *) scales->data;
+            const int32_t  * i_ptr = (const int32_t *) ids->data;
+            float          * d_ptr = (float *) dst->data;
+            switch (code_id) {
+                case GGML_FITQ_CODE_FQ1P75: fitq_get_rows_streams_v4_gfx12_kernel<1, 32,  7, 0, 1, 0, 14><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ2:    fitq_get_rows_streams_v4_gfx12_kernel<2, 32,  8, 0, 1, 0, 16><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ2P5:  fitq_get_rows_streams_v4_gfx12_kernel<2, 32, 10, 0, 1, 0, 20><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ3:    fitq_get_rows_streams_v4_gfx12_kernel<1, 32,  8, 1, 1, 8, 24><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ3P5:  fitq_get_rows_streams_v4_gfx12_kernel<1, 24,  6, 2, 1, 4, 28><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ4:    fitq_get_rows_streams_v4_gfx12_kernel<2, 32,  8, 2, 1, 4, 32><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ4P5:  fitq_get_rows_streams_v4_gfx12_kernel<2, 32, 10, 2, 1, 4, 36><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ5:    fitq_get_rows_streams_v4_gfx12_kernel<2, 32,  8, 3, 4, 7, 40><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ5P5:  fitq_get_rows_streams_v4_gfx12_kernel<2, 24,  6, 4, 3, 4, 44><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                case GGML_FITQ_CODE_FQ6:    fitq_get_rows_streams_v4_gfx12_kernel<3, 32,  8, 4, 3, 4, 48><<<grid, 32, 0, ctx.stream()>>>(w_ptr, s_ptr, i_ptr, d_ptr, ntN, K, ci.centre, unit); return;
+                default: break;
+            }
+        }
+#endif
+
         dim3 block(64, 1, 1);
 
         fitq_get_rows_streams_kernel<<<grid, block, 0, ctx.stream()>>>(
