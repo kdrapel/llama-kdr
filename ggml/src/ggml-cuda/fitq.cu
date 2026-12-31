@@ -2064,7 +2064,7 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
 }
 
 template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS, int BM, bool FUSE_HAD128>
-static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v4_gfx12_prefill_wmma_kernel(
+static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v4_gfx12_prefill_wmma_kernel(
         const uint32_t * __restrict__ streams,
         const float    * __restrict__ s_row,
         const int8_t   * __restrict__ a8,
@@ -2176,22 +2176,29 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
         uint32_t w1_lo, w1_hi;
         load_w(tw_p, w1_lo, w1_hi);
 
+        uint2 b_tiles[NB_TILES];
+        #pragma unroll
+        for (int j = 0; j < NB_TILES; ++j) {
+            b_tiles[j] = smem.as[cur][0][j * 16 + lane_m][a_col_r];
+        }
         const fitq_i32x2_t a0_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
         #pragma unroll
         for (int j = 0; j < NB_TILES; ++j) {
-            const uint2 b2 = smem.as[cur][0][j * 16 + lane_m][a_col_r];
-            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            const fitq_i32x2_t b_vec = { (int) b_tiles[j].x, (int) b_tiles[j].y };
             C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0_vec, true, b_vec, C[j], false);
         }
 
         tw_p += tile_it_stride;
         load_w(tw_p, w_lo, w_hi);
 
+        #pragma unroll
+        for (int j = 0; j < NB_TILES; ++j) {
+            b_tiles[j] = smem.as[cur][1][j * 16 + lane_m][a_col_r];
+        }
         const fitq_i32x2_t a1_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w1_lo, w1_hi);
         #pragma unroll
         for (int j = 0; j < NB_TILES; ++j) {
-            const uint2 b2 = smem.as[cur][1][j * 16 + lane_m][a_col_r];
-            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            const fitq_i32x2_t b_vec = { (int) b_tiles[j].x, (int) b_tiles[j].y };
             C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1_vec, true, b_vec, C[j], false);
         }
 
@@ -2205,19 +2212,26 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 3) fitq_mul_mat_v
         uint32_t w1_lo, w1_hi;
         load_w(tw_p, w1_lo, w1_hi);
 
+        uint2 b_tiles[NB_TILES];
+        #pragma unroll
+        for (int j = 0; j < NB_TILES; ++j) {
+            b_tiles[j] = smem.as[cur][0][j * 16 + lane_m][a_col_r];
+        }
         const fitq_i32x2_t a0_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
         #pragma unroll
         for (int j = 0; j < NB_TILES; ++j) {
-            const uint2 b2 = smem.as[cur][0][j * 16 + lane_m][a_col_r];
-            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            const fitq_i32x2_t b_vec = { (int) b_tiles[j].x, (int) b_tiles[j].y };
             C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0_vec, true, b_vec, C[j], false);
         }
 
+        #pragma unroll
+        for (int j = 0; j < NB_TILES; ++j) {
+            b_tiles[j] = smem.as[cur][1][j * 16 + lane_m][a_col_r];
+        }
         const fitq_i32x2_t a1_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w1_lo, w1_hi);
         #pragma unroll
         for (int j = 0; j < NB_TILES; ++j) {
-            const uint2 b2 = smem.as[cur][1][j * 16 + lane_m][a_col_r];
-            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            const fitq_i32x2_t b_vec = { (int) b_tiles[j].x, (int) b_tiles[j].y };
             C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1_vec, true, b_vec, C[j], false);
         }
         __syncthreads();
