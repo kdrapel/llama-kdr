@@ -500,11 +500,11 @@ void ggml_cuda_op_fitq_hadamard(ggml_backend_cuda_context & ctx, ggml_tensor * d
         const float    * xp = (const float *) x->data;
         const uint32_t * sp = (const uint32_t *) signs->data;
         int8_t         * dp = (int8_t *) dst->data;
-        if (m == 1) {
-            if (nb <= 32)       fitq_hadamard_a8_128_reg_kernel<1024, 1><<<1, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
-            else if (nb <= 64)  fitq_hadamard_a8_128_reg_kernel<1024, 2><<<1, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
-            else if (nb <= 160) fitq_hadamard_a8_128_reg_kernel<1024, 5><<<1, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
-            else                fitq_hadamard_a8_128_2pass_kernel<1024><<<1, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
+        if (m <= 16) {
+            if (nb <= 32)       fitq_hadamard_a8_128_reg_kernel<1024, 1><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
+            else if (nb <= 64)  fitq_hadamard_a8_128_reg_kernel<1024, 2><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
+            else if (nb <= 160) fitq_hadamard_a8_128_reg_kernel<1024, 5><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
+            else                fitq_hadamard_a8_128_2pass_kernel<1024><<<(uint32_t) m, 1024, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
         } else {
             if (nb <= 32)       fitq_hadamard_a8_128_reg_kernel<256,  4><<<(uint32_t) m, 256, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
             else if (nb <= 56)  fitq_hadamard_a8_128_reg_kernel<256,  7><<<(uint32_t) m, 256, 0, ctx.stream()>>>(xp, sp, dp, n, inv_sqrt_b);
@@ -1901,74 +1901,85 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
         }
     }
 
-    __shared__ int32_t red[BM][OT_PER_BLOCK * 16][K_WARPS + 1];
+    constexpr int RED_BM = (BM >= 8) ? 4 : BM;
+    __shared__ int32_t red[RED_BM][OT_PER_BLOCK * 16][K_WARPS + 1];
 
-    if (lane_m < BM) {
-        #pragma unroll
-        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
-            const int base_r = (grp * OT_PER_WARP + oi) * 16 + c_half * 8;
+    for (int m_off = 0; m_off < BM; m_off += RED_BM) {
+        if (m0 + m_off >= M) {
+            break;
+        }
+        if (lane_m >= m_off && lane_m < m_off + RED_BM) {
+            const int rm = lane_m - m_off;
             #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                red[lane_m][base_r + l][kw] = acc[oi][l];
+            for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+                const int base_r = (grp * OT_PER_WARP + oi) * 16 + c_half * 8;
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    red[rm][base_r + l][kw] = acc[oi][l];
+                }
             }
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    if constexpr (FUSE_HAD128) {
-        if (warp_id < BM) {
-            const int64_t m = m0 + warp_id;
-            if (m < M) {
-                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
-                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
-                const float   c_sub = centre_adj * (float) sa_m;
-                const float   sc_u  = sc_m * unit * inv_sqrt_128;
+        if constexpr (FUSE_HAD128) {
+            if (warp_id < RED_BM) {
+                const int64_t m = m0 + m_off + warp_id;
+                if (m < M) {
+                    const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                    const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                    const float   c_sub = centre_adj * (float) sa_m;
+                    const float   sc_u  = sc_m * unit * inv_sqrt_128;
 
-                int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-                const int r0 = lane * 4;
-                #pragma unroll
-                for (int i = 0; i < K_WARPS; ++i) {
-                    s0 += red[warp_id][r0 + 0][i];
-                    s1 += red[warp_id][r0 + 1][i];
-                    s2 += red[warp_id][r0 + 2][i];
-                    s3 += red[warp_id][r0 + 3][i];
+                    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                    const int r0 = lane * 4;
+                    #pragma unroll
+                    for (int i = 0; i < K_WARPS; ++i) {
+                        s0 += red[warp_id][r0 + 0][i];
+                        s1 += red[warp_id][r0 + 1][i];
+                        s2 += red[warp_id][r0 + 2][i];
+                        s3 += red[warp_id][r0 + 3][i];
+                    }
+                    const int64_t g0 = ot0 * 16;
+                    const float4 sr4 = ((const float4 *)(s_row + g0))[lane];
+                    float4 v = make_float4(
+                        ((float) s0 - c_sub) * sc_u * sr4.x,
+                        ((float) s1 - c_sub) * sc_u * sr4.y,
+                        ((float) s2 - c_sub) * sc_u * sr4.z,
+                        ((float) s3 - c_sub) * sc_u * sr4.w);
+                    v = fitq_hadamard_128_warp(v, lane, 1.0f);
+                    const uint32_t sb4 = (out_signs[(g0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu;
+                    if (sb4 & 1u) v.x = -v.x;
+                    if (sb4 & 2u) v.y = -v.y;
+                    if (sb4 & 4u) v.z = -v.z;
+                    if (sb4 & 8u) v.w = -v.w;
+                    ((float4 *)(dst + m * N + g0))[lane] = v;
                 }
-                const int64_t g0 = ot0 * 16;
-                const float4 sr4 = ((const float4 *)(s_row + g0))[lane];
-                float4 v = make_float4(
-                    ((float) s0 - c_sub) * sc_u * sr4.x,
-                    ((float) s1 - c_sub) * sc_u * sr4.y,
-                    ((float) s2 - c_sub) * sc_u * sr4.z,
-                    ((float) s3 - c_sub) * sc_u * sr4.w);
-                v = fitq_hadamard_128_warp(v, lane, 1.0f);
-                const uint32_t sb4 = (out_signs[(g0 >> 5) + (lane >> 3)] >> ((lane & 7) * 4)) & 0xFu;
-                if (sb4 & 1u) v.x = -v.x;
-                if (sb4 & 2u) v.y = -v.y;
-                if (sb4 & 4u) v.z = -v.z;
-                if (sb4 & 8u) v.w = -v.w;
-                ((float4 *)(dst + m * N + g0))[lane] = v;
+            }
+        } else {
+            constexpr int TOTAL_OUT = RED_BM * OT_PER_BLOCK * 16;
+            constexpr int ROWS_PER_BLK = OT_PER_BLOCK * 16;
+            for (int idx = threadIdx.x; idx < TOTAL_OUT; idx += blockDim.x) {
+                const int b = idx / ROWS_PER_BLK;
+                const int r = idx % ROWS_PER_BLK;
+                const int64_t m = m0 + m_off + b;
+                if (m < M) {
+                    const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
+                    const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
+                    const float   c_sub = centre_adj * (float) sa_m;
+                    const float   sc_u  = sc_m * unit;
+                    int32_t sum = 0;
+                    #pragma unroll
+                    for (int i = 0; i < K_WARPS; ++i) {
+                        sum += red[b][r][i];
+                    }
+                    const int64_t out_row = ot0 * 16 + r;
+                    dst[m * N + out_row] = ((float) sum - c_sub) * sc_u * s_row[out_row];
+                }
             }
         }
-    } else {
-        constexpr int TOTAL_OUT = BM * OT_PER_BLOCK * 16;
-        constexpr int ROWS_PER_BLK = OT_PER_BLOCK * 16;
-        for (int idx = threadIdx.x; idx < TOTAL_OUT; idx += blockDim.x) {
-            const int b = idx / ROWS_PER_BLK;
-            const int r = idx % ROWS_PER_BLK;
-            const int64_t m = m0 + b;
-            if (m < M) {
-                const float   sc_m  = (scale_x != nullptr) ? scale_x[m] : *(const float   *)(a8 + m * a_stride + K);
-                const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[m]   : *(const int32_t *)(a8 + m * a_stride + K + 4);
-                const float   c_sub = centre_adj * (float) sa_m;
-                const float   sc_u  = sc_m * unit;
-                int32_t sum = 0;
-                #pragma unroll
-                for (int i = 0; i < K_WARPS; ++i) {
-                    sum += red[b][r][i];
-                }
-                const int64_t out_row = ot0 * 16 + r;
-                dst[m * N + out_row] = ((float) sum - c_sub) * sc_u * s_row[out_row];
-            }
+
+        if (m_off + RED_BM < BM && m0 + m_off + RED_BM < M) {
+            __syncthreads();
         }
     }
 #else
