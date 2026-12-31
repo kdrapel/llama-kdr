@@ -1678,7 +1678,6 @@ static __device__ __forceinline__ fitq_i32x2_t fitq_decode_pair_gfx12(int lane, 
     const int r      = lane & 15;
     const int c_half = lane >> 4;
     const int t_a    = r * 4 + c_half * 2;
-    const int t_b    = t_a + 1;
 
     const uint32_t k0_a = c_half ? 0x67BC822Du : 0xA4B0A0D3u;
     const uint32_t k0_b = c_half ? 0xED744423u : 0x56A38BFBu;
@@ -1697,31 +1696,36 @@ static __device__ __forceinline__ fitq_i32x2_t fitq_decode_pair_gfx12(int lane, 
         st_a = __builtin_amdgcn_alignbit(hi32, lo32, rsh);
         st_b = (rsh == 24) ? __builtin_amdgcn_alignbit(hi32, lo32, 16) : lo32;
     } else {
+        auto extract_l = [](uint32_t hi, uint32_t lo, int bit) -> uint32_t {
+            if constexpr (L_BITS == 32) {
+                return (bit == 0) ? hi : __builtin_amdgcn_alignbit(hi, lo, 32 - bit);
+            } else if constexpr (L_BITS == 24) {
+                return ((bit <= 8) ? (hi >> (8 - bit)) : __builtin_amdgcn_alignbit(hi, lo, 40 - bit)) & 0xFFFFFFu;
+            } else {
+                const int rsh = 64 - L_BITS - bit;
+                return (uint32_t)((((uint64_t) hi << 32) | (uint64_t) lo) >> rsh) & ((1u << L_BITS) - 1u);
+            }
+        };
+
         int sb_a = (t_a + 1) * KS_C - L_BITS;
         if (sb_a < 0) sb_a += B;
-        const int wi_a   = sb_a >> 5;
-        const int wi_a_n = (wi_a + 1 < WC) ? (wi_a + 1) : 0;
-        const int rsh_a  = 64 - L_BITS - (sb_a & 31);
+        const int wi_a    = sb_a >> 5;
+        const int bit_a   = sb_a & 31;
+        const int wi_a_n  = (wi_a + 1 < WC) ? (wi_a + 1) : 0;
+        const int wi_a_nn = (wi_a_n + 1 < WC) ? (wi_a_n + 1) : 0;
+
+        // 3-shuffle word sharing: t_b = t_a + 1 advances by KS_C (< 32) bits
         const uint32_t hi_a = ggml_cuda_shfl(w_lo, wi_a, 32);
         const uint32_t lo_a = ggml_cuda_shfl(w_lo, wi_a_n, 32);
-        if constexpr (L_BITS == 32) {
-            st_a = (rsh_a == 32) ? hi_a : __builtin_amdgcn_alignbit(hi_a, lo_a, rsh_a);
-        } else {
-            st_a = (uint32_t)((((uint64_t) hi_a << 32) | (uint64_t) lo_a) >> rsh_a) & ((1u << L_BITS) - 1u);
-        }
+        const uint32_t lo2  = ggml_cuda_shfl(w_lo, wi_a_nn, 32);
 
-        int sb_b = (t_b + 1) * KS_C - L_BITS;
-        if (sb_b < 0) sb_b += B;
-        const int wi_b   = sb_b >> 5;
-        const int wi_b_n = (wi_b + 1 < WC) ? (wi_b + 1) : 0;
-        const int rsh_b  = 64 - L_BITS - (sb_b & 31);
-        const uint32_t hi_b = ggml_cuda_shfl(w_lo, wi_b, 32);
-        const uint32_t lo_b = ggml_cuda_shfl(w_lo, wi_b_n, 32);
-        if constexpr (L_BITS == 32) {
-            st_b = (rsh_b == 32) ? hi_b : __builtin_amdgcn_alignbit(hi_b, lo_b, rsh_b);
-        } else {
-            st_b = (uint32_t)((((uint64_t) hi_b << 32) | (uint64_t) lo_b) >> rsh_b) & ((1u << L_BITS) - 1u);
-        }
+        const bool cross    = (bit_a + KS_C >= 32);
+        const uint32_t hi_b = cross ? lo_a : hi_a;
+        const uint32_t lo_b = cross ? lo2  : lo_a;
+        const int bit_b     = cross ? (bit_a + KS_C - 32) : (bit_a + KS_C);
+
+        st_a = extract_l(hi_a, lo_a, bit_a);
+        st_b = extract_l(hi_b, lo_b, bit_b);
     }
 
     const uint32_t Aa = st_a * k0_a;
@@ -1835,24 +1839,65 @@ static __global__ void __launch_bounds__(N_GRPS * K_WARPS * 32, (N_GRPS * K_WARP
     const int64_t ot_grp = ot0 + grp * OT_PER_WARP;
     const uint32_t * tile_w = streams + ((int64_t) kw * ntN + ot_grp) * W_WORDS;
     const int64_t tile_stride = (int64_t) K_WARPS * ntN * W_WORDS;
-    const int64_t m_clamped = (m0 + lane_m < M) ? (m0 + lane_m) : (M - 1);
+    const bool m_valid = (m0 + lane_m < M);
+    const int64_t m_clamped = m_valid ? (m0 + lane_m) : (M - 1);
     const int8_t * a8_p = a8 + m_clamped * a_stride + (int64_t) kw * 16 + c_half * 8;
 
-    for (int64_t it = kw; it < ntK; it += K_WARPS, tile_w += tile_stride, a8_p += K_WARPS * 16) {
-        const uint2 b2 = *(const uint2 *) a8_p;
-        const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
-        uint32_t w_lo[OT_PER_WARP];
-        uint32_t w_hi[OT_PER_WARP];
-        #pragma unroll
-        for (int oi = 0; oi < OT_PER_WARP; ++oi) {
-            const uint32_t * tw = tile_w + oi * W_WORDS;
-            w_lo[oi] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
-            w_hi[oi] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+    auto load_tiles = [&](const uint32_t * tw_base, uint32_t (&wl)[OT_PER_WARP], uint32_t (&wh)[OT_PER_WARP]) {
+        if constexpr (OT_PER_WARP == 2 && W_WORDS == 16) {
+            const uint32_t wb = tw_base[lane];
+            wl[0] = wb;
+            wl[1] = ggml_cuda_shfl_xor(wb, 16, 32);
+            wh[0] = 0u;
+            wh[1] = 0u;
+        } else if constexpr (OT_PER_WARP == 2 && W_WORDS < 16) {
+            const uint32_t wb = (lane < 2 * W_WORDS) ? tw_base[lane] : 0u;
+            wl[0] = wb;
+            wl[1] = ggml_cuda_shfl(wb, (lane + W_WORDS) & 31, 32);
+            wh[0] = 0u;
+            wh[1] = 0u;
+        } else {
+            #pragma unroll
+            for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+                const uint32_t * tw = tw_base + oi * W_WORDS;
+                wl[oi] = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+                wh[oi] = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+            }
         }
+    };
+
+    uint2 b2 = make_uint2(0u, 0u);
+    uint32_t w_lo[OT_PER_WARP];
+    uint32_t w_hi[OT_PER_WARP];
+    if (kw < ntK) {
+        b2 = m_valid ? *(const uint2 *) a8_p : make_uint2(0u, 0u);
+        load_tiles(tile_w, w_lo, w_hi);
+    }
+
+    for (int64_t it = kw; it < ntK; it += K_WARPS, tile_w += tile_stride, a8_p += K_WARPS * 16) {
+        const bool has_nxt = (it + K_WARPS < ntK);
+        uint2 b2_nxt = make_uint2(0u, 0u);
+        uint32_t w_lo_nxt[OT_PER_WARP];
+        uint32_t w_hi_nxt[OT_PER_WARP];
+        if (has_nxt) {
+            b2_nxt = m_valid ? *(const uint2 *)(a8_p + K_WARPS * 16) : make_uint2(0u, 0u);
+            load_tiles(tile_w + tile_stride, w_lo_nxt, w_hi_nxt);
+        }
+
+        const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
         #pragma unroll
         for (int oi = 0; oi < OT_PER_WARP; ++oi) {
             const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo[oi], w_hi[oi]);
             acc[oi] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, acc[oi], false);
+        }
+
+        if (has_nxt) {
+            b2 = b2_nxt;
+            #pragma unroll
+            for (int oi = 0; oi < OT_PER_WARP; ++oi) {
+                w_lo[oi] = w_lo_nxt[oi];
+                w_hi[oi] = w_hi_nxt[oi];
+            }
         }
     }
 
@@ -1956,7 +2001,7 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
     constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
     const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
 
-    // zero weight LDS: double-buffered activations only (2 KB for BM=64, 4 KB for BM=128)
+    // zero weight LDS: double-buffered BK=16 activations only (2 KB for BM=64, 4 KB for BM=128)
     __shared__ union {
         uint2 as[2][BM][2];
         float epi[16][132];
@@ -1967,10 +2012,23 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
     const int tid_flat = warp_id * 32 + lane;
     const int lane_m   = lane & 15;
     const int c_half   = lane >> 4;
+    const int a_col_r  = c_half ^ ((lane_m >> 3) & 1);
 
-    const int64_t ot0 = (int64_t) blockIdx.x * 8;
+    // 2D CTA swizzling for Infinity Cache weight reuse across M-tiles
+    const int grid_n = (int) gridDim.x;
+    const int grid_m = (int) gridDim.y;
+    const int linear_id = (int) blockIdx.y * grid_n + (int) blockIdx.x;
+    constexpr int SWIZZLE_N = 8;
+    const int group_size = SWIZZLE_N * grid_m;
+    const int group_id   = linear_id / group_size;
+    const int in_group   = linear_id - group_id * group_size;
+    const int group_n_start = group_id * SWIZZLE_N;
+    const int blk_n = group_n_start + (in_group / grid_m);
+    const int blk_m = in_group % grid_m;
+
+    const int64_t ot0 = (int64_t) blk_n * 8;
     const int64_t n0  = ot0 * 16;
-    const int64_t m0  = (int64_t) blockIdx.y * BM;
+    const int64_t m0  = (int64_t) blk_m * BM;
 
     fitq_i32x8_t C[NB_TILES];
     #pragma unroll
@@ -1983,6 +2041,7 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
 
     const int a_row_l = tid_flat >> 1; // 0..127
     const int a_col_l = tid_flat & 1;  // 0..1 (8 bytes each -> 16 bytes/row)
+    const int a_col_w = a_col_l ^ ((a_row_l >> 3) & 1);
     const int64_t a_gm = m0 + a_row_l;
     const bool a_in    = (a_row_l < BM);
     const bool a_valid = a_in && (a_gm < M);
@@ -1990,7 +2049,7 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
     uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tile_w[lane] : 0u) : tile_w[lane];
     uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tile_w[lane + 32] : 0u;
     if (a_in) {
-        smem.as[0][a_row_l][a_col_l] = a_valid ? ((const uint2 *)(a8 + a_gm * a_stride))[a_col_l] : make_uint2(0u, 0u);
+        smem.as[0][a_row_l][a_col_w] = a_valid ? ((const uint2 *)(a8 + a_gm * a_stride))[a_col_l] : make_uint2(0u, 0u);
     }
     __syncthreads();
 
@@ -2014,14 +2073,14 @@ static __global__ void __launch_bounds__(256, (BM == 64) ? 4 : 2) fitq_mul_mat_v
 
         #pragma unroll
         for (int j = 0; j < NB_TILES; ++j) {
-            const uint2 b2 = smem.as[cur][j * 16 + lane_m][c_half];
+            const uint2 b2 = smem.as[cur][j * 16 + lane_m][a_col_r];
             const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
             C[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, C[j], false);
         }
 
         if (it + 1 < ntK) {
             if (a_in) {
-                smem.as[nxt][a_row_l][a_col_l] = a_nxt;
+                smem.as[nxt][a_row_l][a_col_w] = a_nxt;
             }
             w_lo = w_lo_nxt;
             w_hi = w_hi_nxt;
@@ -2596,6 +2655,7 @@ static __global__ void fitq_get_rows_streams_kernel(
         int64_t          K,
         struct ggml_fitq_code_info c,
         float            unit) {
+    (void) ntK;
     const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
     const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
 
