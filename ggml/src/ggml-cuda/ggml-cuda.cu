@@ -99,6 +99,14 @@
 #include <nvml.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#endif // defined(_WIN32) && defined(GGML_USE_HIP)
+
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
 #define GGML_LOG_WARN_ONCE(str) \
@@ -3528,6 +3536,69 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 }
 #endif // defined(__linux__)
 
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+// hipMemGetInfo ignores VRAM held by other WDDM processes (dwm, browsers, etc.).
+// Clamp free memory to DXGI's OS-enforced local budget minus this process's usage.
+static bool ggml_hip_win32_get_dxgi_free_memory(size_t hip_total, size_t * out_free) {
+    using PFN_CreateDXGIFactory1 = HRESULT (WINAPI *)(REFIID, void **);
+
+    HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgi) {
+        return false;
+    }
+
+    auto create_factory = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    IDXGIFactory4 * factory = nullptr;
+    if (!create_factory || FAILED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void **>(&factory))) || !factory) {
+        FreeLibrary(dxgi);
+        return false;
+    }
+
+    IDXGIAdapter3 * best_adapter = nullptr;
+    size_t best_diff = SIZE_MAX;
+
+    for (UINT i = 0; ; ++i) {
+        IDXGIAdapter1 * adapter1 = nullptr;
+        if (factory->EnumAdapters1(i, &adapter1) == DXGI_ERROR_NOT_FOUND || !adapter1) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(adapter1->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && desc.VendorId == 0x1002) {
+            const size_t ded = (size_t) desc.DedicatedVideoMemory;
+            const size_t diff = ded > hip_total ? ded - hip_total : hip_total - ded;
+            if (diff < best_diff) {
+                IDXGIAdapter3 * adapter3 = nullptr;
+                if (SUCCEEDED(adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3))) && adapter3) {
+                    if (best_adapter) {
+                        best_adapter->Release();
+                    }
+                    best_adapter = adapter3;
+                    best_diff = diff;
+                }
+            }
+        }
+        adapter1->Release();
+    }
+
+    bool ok = false;
+    // require a close match (within 256 MiB) so we never bind to the wrong GPU
+    if (best_adapter && best_diff <= (size_t) 256 * 1024 * 1024) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+        if (SUCCEEDED(best_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            *out_free = info.Budget > info.CurrentUsage ? (size_t) (info.Budget - info.CurrentUsage) : 0;
+            ok = true;
+        }
+    }
+
+    if (best_adapter) {
+        best_adapter->Release();
+    }
+    factory->Release();
+    FreeLibrary(dxgi);
+    return ok;
+}
+#endif // defined(_WIN32) && defined(GGML_USE_HIP)
+
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
@@ -3539,6 +3610,13 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         *total = 0;
         return;
     }
+
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    size_t dxgi_free = 0;
+    if (ggml_hip_win32_get_dxgi_free_memory(*total, &dxgi_free) && dxgi_free < *free) {
+        *free = dxgi_free;
+    }
+#endif // defined(_WIN32) && defined(GGML_USE_HIP)
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
