@@ -149,6 +149,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool seq_tree_commit(llama_seq_id seq_id, const int32_t * kept_nodes, int32_t n_kept) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -379,6 +380,9 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // cell indices of the last tree ubatch per sequence, used by seq_tree_commit()
+    std::vector<std::vector<uint32_t>> last_tree_cells;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;

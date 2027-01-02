@@ -83,7 +83,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"copy",           COMMON_SPECULATIVE_TYPE_COPY}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -208,6 +209,10 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    virtual bool process_rows(llama_seq_id /*seq_id*/, const std::vector<int32_t> & /*target_rows*/, const std::vector<llama_pos> & /*positions*/) {
+        return true;
+    }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1332,6 +1337,32 @@ public:
         return true;
     }
 
+    bool process_rows(llama_seq_id seq_id, const std::vector<int32_t> & target_rows, const std::vector<llama_pos> & positions) override {
+        if (!use_dev_features || target_rows.empty()) {
+            return true;
+        }
+        GGML_ASSERT(target_rows.size() == positions.size());
+        const int32_t n_rows = (int32_t) target_rows.size();
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(params.ctx_dft);
+        for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                const llama_pos p = positions[offset + i];
+                const llama_pos pos_arr[4] = { p, p, p, 0 };
+                batch_inject.add_embd_row(target_rows[offset + i], pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                        __func__, rc, (int) n_chunk, (int) offset);
+                return false;
+            }
+            store_context_features(seq_id, n_chunk);
+        }
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -1704,8 +1735,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_seed.assign(n_seq, -1);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+        const int32_t eff_n_max = params.draft.tree_size > 1 ? std::min(params.draft.tree_size, block_size) - 1 : (block_size - 1);
         init({
-            /* .n_draft_max      = */ block_size - 1,
+            /* .n_draft_max      = */ eff_n_max,
             /* .backend_sampling = */ false,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
@@ -1741,7 +1773,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = (params.tree_size > 1 && dp.result_tree != nullptr)
+                ? (std::min(block_size, (int32_t) std::max(params.n_max + 1, params.tree_size)) - 1)
+                : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1785,6 +1819,218 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+
+            int32_t W = std::min(params.tree_size, block_size);
+            if (dp.n_max > 0) {
+                W = std::min(W, dp.n_max + 1);
+            }
+            if (W > 1 && dp.result_tree != nullptr && n_block_tokens > 1) {
+                const int32_t top_k = selector_top_k;
+                const int32_t max_d = n_block_tokens - 1;
+                auto & tree = *dp.result_tree;
+                tree.clear();
+                tree.tokens.resize(W);
+                tree.parent.assign(W, -1);
+                tree.depth.assign(W, 0);
+                tree.anc_mask.assign(W, 0u);
+                tree.top_k = top_k;
+                tree.cand.resize(max_d);
+                for (int32_t d = 0; d < max_d; ++d) {
+                    const float * row = lattice + (size_t) (beg + d + 1) * n_embd_dec;
+                    tree.cand[d].resize(top_k);
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        tree.cand[d][k] = (llama_token) row[k];
+                    }
+                }
+                if (sample) {
+                    tree.q.assign(W, std::vector<float>(top_k, 0.0f));
+                    tree.pick.assign(W, -1);
+                }
+
+                tree.tokens[0] = dp.id_last;
+                tree.parent[0] = -1;
+                tree.depth[0] = 0;
+                tree.anc_mask[0] = 1u;
+
+                std::vector<int32_t> cand_idx(W, 0); // predecessor index in cand[d-1] for each node
+                std::vector<double>  reach(W, 0.0);
+                reach[0] = 1.0;
+
+                // per-node child probability distributions (computed lazily on expansion)
+                std::vector<std::vector<double>> probs(W);
+                std::vector<std::vector<uint8_t>> used(W);
+
+                auto expand_node = [&](int32_t n) {
+                    const int32_t d = tree.depth[n];
+                    if (d >= max_d) {
+                        return;
+                    }
+                    const float * row = lattice + (size_t) (beg + d + 1) * n_embd_dec;
+                    const float * scores = row + top_k + (size_t) cand_idx[n] * top_k;
+                    float smax = scores[0];
+                    for (int32_t k = 1; k < top_k; ++k) {
+                        if (scores[k] > smax) smax = scores[k];
+                    }
+                    probs[n].resize(top_k);
+                    double z = 0.0;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        const double w = std::exp((double)(scores[k] - smax) / (double) temp);
+                        probs[n][k] = w;
+                        z += w;
+                    }
+                    const double inv_z = z > 0.0 ? 1.0 / z : 0.0;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        probs[n][k] *= inv_z;
+                    }
+                    used[n].assign(top_k, 0);
+                    if (sample) {
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            tree.q[n][k] = (float) probs[n][k];
+                        }
+                    }
+                };
+
+                expand_node(0);
+                int32_t n_nodes = 1;
+
+                while (n_nodes < W) {
+                    int32_t best_p = -1;
+                    int32_t best_k = -1;
+                    double  best_v = -1.0;
+
+                    for (int32_t p = 0; p < n_nodes; ++p) {
+                        if (tree.depth[p] >= max_d || probs[p].empty()) {
+                            continue;
+                        }
+                        if (sample) {
+                            // expected probability of the next child drawn without replacement from probs[p]
+                            double sum_w = 0.0, sum_w2 = 0.0;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                if (!used[p][k]) {
+                                    const double w = probs[p][k];
+                                    sum_w += w;
+                                    sum_w2 += w * w;
+                                }
+                            }
+                            if (sum_w <= 0.0) {
+                                continue;
+                            }
+                            const double ev = reach[p] * (sum_w2 / sum_w);
+                            if (ev > best_v) {
+                                best_v = ev;
+                                best_p = p;
+                            }
+                        } else {
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                if (used[p][k]) continue;
+                                const double val = reach[p] * probs[p][k];
+                                if (val > best_v) {
+                                    best_v = val;
+                                    best_p = p;
+                                    best_k = k;
+                                }
+                            }
+                        }
+                    }
+
+                    if (best_p < 0) {
+                        break;
+                    }
+
+                    if (sample) {
+                        double sum_w = 0.0;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            if (!used[best_p][k]) sum_w += probs[best_p][k];
+                        }
+                        double u = std::uniform_real_distribution<double>(0.0, sum_w)(dflash2_rng[seq_id]);
+                        best_k = -1;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            if (used[best_p][k]) continue;
+                            best_k = k;
+                            u -= probs[best_p][k];
+                            if (u <= 0.0) break;
+                        }
+                        double sum_w2 = 0.0;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            if (!used[best_p][k]) sum_w2 += probs[best_p][k] * probs[best_p][k];
+                        }
+                        reach[n_nodes] = reach[best_p] * (sum_w2 / sum_w);
+                        tree.pick[n_nodes] = best_k;
+                    } else {
+                        reach[n_nodes] = best_v;
+                    }
+
+                    used[best_p][best_k] = 1;
+                    const int32_t d = tree.depth[best_p];
+                    tree.tokens[n_nodes] = tree.cand[d][best_k];
+                    tree.parent[n_nodes] = best_p;
+                    tree.depth[n_nodes]  = d + 1;
+                    tree.anc_mask[n_nodes] = tree.anc_mask[best_p] | (1u << n_nodes);
+                    cand_idx[n_nodes] = best_k;
+                    expand_node(n_nodes);
+                    n_nodes++;
+                }
+
+                tree.tokens.resize(n_nodes);
+                tree.parent.resize(n_nodes);
+                tree.depth.resize(n_nodes);
+                tree.anc_mask.resize(n_nodes);
+                if (sample) {
+                    tree.q.resize(n_nodes);
+                    tree.pick.resize(n_nodes);
+                }
+
+                // Reorder nodes by non-decreasing depth so batch positions never decrease.
+                std::vector<int32_t> new_to_old(n_nodes);
+                for (int32_t i = 0; i < n_nodes; ++i) {
+                    new_to_old[i] = i;
+                }
+                std::stable_sort(new_to_old.begin(), new_to_old.end(), [&](int32_t a, int32_t b) {
+                    return tree.depth[a] < tree.depth[b];
+                });
+                std::vector<int32_t> old_to_new(n_nodes);
+                for (int32_t ni = 0; ni < n_nodes; ++ni) {
+                    old_to_new[new_to_old[ni]] = ni;
+                }
+                std::vector<llama_token> new_tokens(n_nodes);
+                std::vector<int32_t>     new_parent(n_nodes, -1);
+                std::vector<int32_t>     new_depth(n_nodes, 0);
+                std::vector<uint32_t>    new_anc(n_nodes, 0u);
+                for (int32_t ni = 0; ni < n_nodes; ++ni) {
+                    const int32_t oi = new_to_old[ni];
+                    new_tokens[ni] = tree.tokens[oi];
+                    new_depth[ni]  = tree.depth[oi];
+                    if (tree.parent[oi] >= 0) {
+                        new_parent[ni] = old_to_new[tree.parent[oi]];
+                        new_anc[ni]    = new_anc[new_parent[ni]] | (1u << ni);
+                    } else {
+                        new_parent[ni] = -1;
+                        new_anc[ni]    = (1u << ni);
+                    }
+                }
+                tree.tokens   = std::move(new_tokens);
+                tree.parent   = std::move(new_parent);
+                tree.depth    = std::move(new_depth);
+                tree.anc_mask = std::move(new_anc);
+                if (sample) {
+                    std::vector<std::vector<float>> new_q(n_nodes);
+                    std::vector<int32_t>            new_pick(n_nodes, -1);
+                    for (int32_t ni = 0; ni < n_nodes; ++ni) {
+                        const int32_t oi = new_to_old[ni];
+                        new_q[ni]    = std::move(tree.q[oi]);
+                        new_pick[ni] = tree.pick[oi];
+                    }
+                    tree.q    = std::move(new_q);
+                    tree.pick = std::move(new_pick);
+                }
+
+                result.clear();
+                result.reserve(n_nodes > 1 ? n_nodes - 1 : 0);
+                for (int32_t i = 1; i < n_nodes; ++i) {
+                    result.push_back(tree.tokens[i]);
+                }
+                continue;
             }
 
             std::vector<float>   probs;
@@ -2521,6 +2767,170 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
+struct common_speculative_impl_copy : public common_speculative_impl {
+    struct copy_index {
+        static constexpr int32_t K = 8;
+        static constexpr int32_t k_look = 64;
+        static constexpr int32_t k_max_match = 512;
+
+        std::vector<llama_token> h;
+        std::vector<int32_t> prev;
+        std::unordered_map<uint64_t, int32_t> head;
+
+        static uint64_t mix(uint64_t k, llama_token t) {
+            return (k ^ (uint32_t) t) * 0x9E3779B97F4A7C15ull + 0x7F4A7C15ull;
+        }
+
+        void clear() {
+            h.clear();
+            prev.clear();
+            head.clear();
+        }
+
+        void push(llama_token t) {
+            h.push_back(t);
+            prev.push_back(-1);
+            if ((int32_t) h.size() < K) {
+                return;
+            }
+            uint64_t k = 0;
+            for (size_t i = h.size() - K; i < h.size(); ++i) {
+                k = mix(k, h[i]);
+            }
+            auto [it, fresh] = head.try_emplace(k, (int32_t) h.size() - 1);
+            if (!fresh) {
+                prev.back() = it->second;
+                it->second = (int32_t) h.size() - 1;
+            }
+        }
+
+        // longest earlier suffix match ending at next; returns position after it and match length
+        int32_t find(llama_token next, int32_t & len) const {
+            len = 0;
+            const int32_t n = (int32_t) h.size();
+            if (n < K) {
+                return -1;
+            }
+            uint64_t k = 0;
+            for (int32_t i = n - K + 1; i < n; ++i) {
+                k = mix(k, h[i]);
+            }
+            const auto it = head.find(mix(k, next));
+            int32_t at = -1;
+            int32_t e = it == head.end() ? -1 : it->second;
+            for (int32_t look = 0; e >= 0 && look < k_look; ++look, e = prev[e]) {
+                if (h[e] != next || e + 1 >= n) {
+                    continue;
+                }
+                int32_t l = 1;
+                while (l < k_max_match && l <= e && h[e - l] == h[n - l]) {
+                    ++l;
+                }
+                if (l > len) {
+                    len = l;
+                    at = e + 1;
+                }
+            }
+            return at;
+        }
+    };
+
+    struct seq_info {
+        copy_index idx;
+        int32_t copy_need = 0;
+        int64_t n_rounds = 0;
+        int64_t n_kept = 0;
+    };
+
+    common_params_speculative_copy params;
+    std::vector<seq_info> sinfos;
+
+    common_speculative_impl_copy(const common_params_speculative & sparams, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_COPY, n_seq, sparams.copy.n_max)
+        , params(sparams.copy)
+        , sinfos(n_seq) {
+        SPC_TRC("%s", "adding speculative implementation 'copy'\n");
+        SPC_TRC("- n_min=%d, n_max=%d\n", params.n_min, params.n_max);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        auto & sinfo = sinfos[seq_id];
+        sinfo.idx.clear();
+        for (const llama_token t : prompt) {
+            sinfo.idx.push(t);
+        }
+        sinfo.copy_need = params.n_min;
+        sinfo.n_rounds = 0;
+        sinfo.n_kept = 0;
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.prompt || !dp.result) {
+                continue;
+            }
+
+            auto & sinfo = sinfos[seq_id];
+            const auto & prompt = *dp.prompt;
+
+            if (prompt.size() < sinfo.idx.h.size() ||
+                (!sinfo.idx.h.empty() && sinfo.idx.h.back() != prompt[sinfo.idx.h.size() - 1])) {
+                sinfo.idx.clear();
+                for (const llama_token t : prompt) {
+                    sinfo.idx.push(t);
+                }
+            } else {
+                for (size_t i = sinfo.idx.h.size(); i < prompt.size(); ++i) {
+                    sinfo.idx.push(prompt[i]);
+                }
+            }
+
+            int32_t match_len = 0;
+            const int32_t at = sinfo.idx.find(dp.id_last, match_len);
+            if (at < 0 || match_len < std::max(params.n_min, sinfo.copy_need) || at >= (int32_t) sinfo.idx.h.size()) {
+                continue;
+            }
+
+            const int32_t avail = (int32_t) sinfo.idx.h.size() - at;
+            const int32_t n_copy = std::min(params.n_max, avail);
+            if (n_copy <= 0) {
+                continue;
+            }
+
+            auto & result = *dp.result;
+            result.clear();
+            result.reserve(n_copy);
+            for (int32_t k = 0; k < n_copy; ++k) {
+                result.push_back(sinfo.idx.h[at + k]);
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other) {
+            return;
+        }
+        auto & sinfo = sinfos[seq_id];
+        sinfo.n_rounds++;
+        sinfo.n_kept += n_accepted;
+        // double threshold after a poor copy round, reset after a good one
+        const int32_t low_thr  = std::max(4, (params.n_max * 45) / 100);
+        const int32_t high_thr = std::max(low_thr + 2, (params.n_max * 65) / 100);
+        if (n_accepted < low_thr) {
+            sinfo.copy_need = std::min(96, std::max(params.n_min, sinfo.copy_need) * 2);
+        } else if (n_accepted >= high_thr) {
+            sinfo.copy_need = params.n_min;
+        }
+    }
+};
+
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
 
@@ -3013,6 +3423,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_COPY:           return "copy";
         default:                                     return "unknown";
     }
 }
@@ -3099,7 +3510,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                n_max = std::max(n_max, std::max(0, std::max(spec->draft.n_max, spec->draft.tree_size - 1)));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3115,6 +3526,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_COPY:
+                n_max = std::max(n_max, std::max(0, spec->copy.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3408,10 +3822,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_COPY);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3523,6 +3938,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_COPY: {
+                impls.push_back(std::make_unique<common_speculative_impl_copy>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3542,6 +3961,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_COPY:
                 return false;
             default:
                 return true;
@@ -3631,6 +4051,24 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const std::vector<int32_t> & target_rows,
+        const std::vector<llama_pos> & positions) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(seq_id, target_rows, positions);
+    }
+
+    return result;
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -3684,6 +4122,23 @@ void common_speculative_draft(common_speculative * spec) {
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
                             dp.result_q->resize(dp.n_max);
+                        }
+                        if (dp.result_tree && dp.result_tree->tokens.size() > result.size() + 1) {
+                            const size_t new_w = result.empty() ? 0 : (result.size() + 1);
+                            if (new_w <= 1) {
+                                dp.result_tree->clear();
+                            } else {
+                                dp.result_tree->tokens.resize(new_w);
+                                dp.result_tree->parent.resize(new_w);
+                                dp.result_tree->depth.resize(new_w);
+                                dp.result_tree->anc_mask.resize(new_w);
+                                if (dp.result_tree->q.size() > new_w) {
+                                    dp.result_tree->q.resize(new_w);
+                                }
+                                if (dp.result_tree->pick.size() > new_w) {
+                                    dp.result_tree->pick.resize(new_w);
+                                }
+                            }
                         }
                     }
                 }

@@ -440,6 +440,7 @@ extern "C" {
         GGML_OP_FITQ_HADAMARD,
         GGML_OP_FITQ_MUL_MAT,
         GGML_OP_FITQ_GET_ROWS,
+        GGML_OP_FITQ_MUL_MAT_TOPK,
 
         GGML_OP_COUNT,
     };
@@ -2756,6 +2757,20 @@ extern "C" {
             struct ggml_tensor  * ids,
             int32_t               code_id,
             float                 unit);
+
+    // streams: I32 [W, N/16, K/16], s_row: F32 [N], x: F32 [K, M] or I8 [K+16, M] -> F32 [top_k, 2, M]
+    // plane y=0: top_k logit values; plane y=1: token IDs cast to F32
+    GGML_API struct ggml_tensor * ggml_fitq_mul_mat_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * s_row,
+            struct ggml_tensor  * x,
+            int32_t               code_id,
+            float                 unit,
+            int32_t               top_k,
+            int32_t               n_vocab,
+            float                 logit_scale,
+            float                 softcap);
 
     // loss function
 

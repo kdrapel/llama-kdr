@@ -2966,6 +2966,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
         }
+        if (t.tree_anc_mask != 0 && !llama_batch_ext_set_tree_mask(res, idx, t.tree_anc_mask)) {
+            GGML_ABORT("%s: failed to set the tree mask of the entry at index %d\n", __func__, i);
+        }
     }
 
     return res;

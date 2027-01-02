@@ -1,6 +1,7 @@
 #include "models.h"
 #include "ggml-fitq.h"
 
+#include <array>
 #include <cstdlib>
 #include <cstring>
 
@@ -263,10 +264,30 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     ggml_tensor * inpL;
 
     if (m.is_fitq) {
-        auto inp = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
+        const int64_t n_embd_inp = hparams.n_embd_inp();
+        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+
         inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        cb(inp->tokens, "inp_tokens", -1);
         ggml_set_input(inp->tokens);
-        inpL = ggml_fitq_get_rows(ctx0, m.fitq_tok_embd_q, m.fitq_tok_embd_scales, inp->tokens);
+        res->t_inp_tokens = inp->tokens;
+
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+        cb(inp->embd, "inp_embd", -1);
+        ggml_set_input(inp->embd);
+
+        ggml_tensor * embd0 = ggml_fitq_get_rows(ctx0, m.fitq_tok_embd_q, m.fitq_tok_embd_scales, inp->tokens);
+        ggml_build_forward_order(gf, embd0);
+
+        ggml_tensor * embd1 = inp->embd;
+        GGML_ASSERT(ggml_are_same_shape(embd0, embd1));
+        GGML_ASSERT(ggml_are_same_stride(embd0, embd1));
+
+        std::array<ggml_tensor *, 2> inps = { embd0, embd1 };
+        const int idx = ubatch.token ? 0 : 1;
+        inpL = ggml_build_forward_select(gf, inps.data(), 2, idx);
+        res->t_inp_embd = inpL;
+
         res->add_input(std::move(inp));
     } else {
         inpL = build_inp_embd(model.tok_embd);

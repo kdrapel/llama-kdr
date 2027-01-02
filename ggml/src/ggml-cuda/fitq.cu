@@ -22,7 +22,9 @@
 #endif
 
 #include <cstring>
+#include <mutex>
 #include <type_traits>
+#include <vector>
 
 static __global__ void fitq_hadamard_kernel(
         const float    * x,
@@ -2994,4 +2996,651 @@ void ggml_cuda_op_fitq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * d
         (const int32_t *) ids->data,
         (float *) dst->data,
         d);
+}
+
+// ============================================================================
+// 1-bit block-screened FITQ draft lm_head + exact top-k rescore (gfx12 wave32)
+// ============================================================================
+
+#if defined(GGML_USE_HIP)
+
+static constexpr int FITQ_LMQ_BLK_ROWS    = 64;   // 4 tiles of 16 rows
+static constexpr int FITQ_LMQ_MAX_RES_BLK = 1024; // cap on deduplicated rescored blocks
+static constexpr int FITQ_LMQ_TOP_B       = 32;   // screened blocks per token (32 * 64 = 2048 rows)
+
+struct fitq_lmq1_entry {
+    int          device = -1;
+    const void * key    = nullptr;
+    int64_t      N      = 0;
+    int64_t      K      = 0;
+    uint32_t   * d_sign = nullptr; // [K/64, ntN, 32] in gfx12 wave32 WMMA A-fragment order
+    float      * d_scl  = nullptr; // [N] mean(|w|) * unit * s_row / 100
+};
+
+static std::mutex g_fitq_lmq1_mutex;
+static std::vector<fitq_lmq1_entry> g_fitq_lmq1_cache;
+
+static __device__ __forceinline__ uint32_t fitq_lmq_unpack4_1b(uint32_t b4) {
+    const uint32_t r0 = (b4 & 1u) ? 0x00000064u : 0x0000009Cu;
+    const uint32_t r1 = (b4 & 2u) ? 0x00006400u : 0x00009C00u;
+    const uint32_t r2 = (b4 & 4u) ? 0x00640000u : 0x009C0000u;
+    const uint32_t r3 = (b4 & 8u) ? 0x64000000u : 0x9C000000u;
+    return r0 | r1 | r2 | r3;
+}
+
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
+static __global__ void __launch_bounds__(32) fitq_lmq1_build_kernel(
+        const uint32_t * __restrict__ streams,
+        float          * __restrict__ row_abs,
+        uint32_t       * __restrict__ d_sign,
+        int64_t          ntN,
+        int64_t          ntK,
+        float            centre) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    GGML_UNUSED(ntK);
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+    const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
+
+    const int64_t ot  = blockIdx.x;
+    const int64_t kp4 = blockIdx.y;
+    const int lane    = threadIdx.x;
+    const int lane_m  = lane & 15;
+
+    uint32_t packed = 0u;
+    float abs_sum   = 0.0f;
+
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int64_t it = kp4 * 4 + t;
+        const uint32_t * tw = streams + (it * ntN + ot) * W_WORDS;
+        const uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw[lane] : 0u) : tw[lane];
+        const uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw[lane + 32] : 0u;
+
+        const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
+        const uint32_t qa = (uint32_t) a_vec[0];
+        const uint32_t qb = (uint32_t) a_vec[1];
+
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float va = (SIGNED_SHIFT ? (float)(int8_t)((qa >> (8 * b)) & 0xFFu) : (float)((qa >> (8 * b)) & 0xFFu)) - centre_adj;
+            const float vb = (SIGNED_SHIFT ? (float)(int8_t)((qb >> (8 * b)) & 0xFFu) : (float)((qb >> (8 * b)) & 0xFFu)) - centre_adj;
+            abs_sum += fabsf(va) + fabsf(vb);
+            if (va >= 0.0f) packed |= (1u << (t * 8 + b));
+            if (vb >= 0.0f) packed |= (1u << (t * 8 + 4 + b));
+        }
+    }
+
+    d_sign[((size_t) kp4 * ntN + ot) * 32 + lane] = packed;
+    // c_half=0 and c_half=1 share the same output row lane_m
+    atomicAdd(row_abs + ot * 16 + lane_m, abs_sum);
+#else
+    GGML_UNUSED_VARS(streams, row_abs, d_sign, ntN, ntK, centre);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void __launch_bounds__(256) fitq_lmq1_finalize_scl_kernel(
+        const float * __restrict__ row_abs,
+        const float * __restrict__ s_row,
+        float       * __restrict__ d_scl,
+        int64_t       N,
+        int64_t       K,
+        float         unit) {
+    const int64_t n = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (n >= N) return;
+    d_scl[n] = (row_abs[n] * (1.0f / (float) K)) * unit * s_row[n] * 0.01f;
+}
+
+static __global__ void __launch_bounds__(128) fitq_lmq1_screen_gfx12_kernel(
+        const uint32_t * __restrict__ d_sign,
+        const float    * __restrict__ d_scl,
+        const int8_t   * __restrict__ a8,
+        const float    * __restrict__ scale_x,
+        float          * __restrict__ blk_max,
+        int64_t          ntN,
+        int64_t          ntK,
+        int64_t          K,
+        int64_t          a_stride,
+        int64_t          M,
+        int64_t          n_vocab,
+        int64_t          n_blks) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    const int64_t blk = blockIdx.x;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int lane_m  = lane & 15;
+    const int c_half  = lane >> 4;
+    const int64_t ot  = blk * 4 + warp_id;
+
+    fitq_i32x8_t acc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    const int64_t n_kp4 = ntK >> 2;
+    const bool m_valid = (lane_m < M);
+    const int64_t m_clamped = m_valid ? lane_m : (M - 1);
+    const int8_t * a8_p = a8 + m_clamped * a_stride + c_half * 8;
+    const uint32_t * sp = d_sign + (size_t) ot * 32 + lane;
+    const size_t s_stride = (size_t) ntN * 32;
+
+    #pragma unroll 1
+    for (int64_t kp4 = 0; kp4 < n_kp4; ++kp4, sp += s_stride, a8_p += 64) {
+        const uint32_t bits = *sp;
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint2 b2 = m_valid ? *(const uint2 *)(a8_p + t * 16) : make_uint2(0u, 0u);
+            const fitq_i32x2_t a_vec = {
+                (int) fitq_lmq_unpack4_1b(bits >> (t * 8)),
+                (int) fitq_lmq_unpack4_1b(bits >> (t * 8 + 4))
+            };
+            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, acc, false);
+        }
+    }
+
+    __shared__ float s_max[4][16];
+    float local_max = -1e30f;
+    if (m_valid) {
+        const float sc_m = (scale_x != nullptr) ? scale_x[lane_m] : *(const float *)(a8 + lane_m * a_stride + K);
+        const int64_t row_base = ot * 16 + c_half * 8;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int64_t n = row_base + l;
+            if (n < n_vocab) {
+                const float v = (float) acc[l] * d_scl[n] * sc_m;
+                local_max = fmaxf(local_max, v);
+            }
+        }
+    }
+    const float other_half = __shfl_xor(local_max, 16, 32);
+    local_max = fmaxf(local_max, other_half);
+    if (c_half == 0) {
+        s_max[warp_id][lane_m] = local_max;
+    }
+    __syncthreads();
+
+    if (warp_id == 0 && lane_m < M && c_half == 0) {
+        float bm = fmaxf(fmaxf(s_max[0][lane_m], s_max[1][lane_m]), fmaxf(s_max[2][lane_m], s_max[3][lane_m]));
+        blk_max[(size_t) lane_m * n_blks + blk] = bm;
+    }
+#else
+    GGML_UNUSED_VARS(d_sign, d_scl, a8, scale_x, blk_max, ntN, ntK, K, a_stride, M, n_vocab, n_blks);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void __launch_bounds__(512) fitq_lmq_pick_blks_kernel(
+        const float * __restrict__ blk_max,
+        int64_t       n_blks,
+        int           M,
+        int           top_b,
+        uint16_t    * __restrict__ blk_list,
+        int         * __restrict__ blk_cnt) {
+    // 128 * 32 = 4096 blocks covered (Muse Glimmer has 3157 blocks)
+    __shared__ uint32_t s_flag[128];
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < 128) s_flag[tid] = 0u;
+    __syncthreads();
+
+    if (warp < M) {
+        const float * row = blk_max + (size_t) warp * n_blks;
+        const int max_j = (int)((n_blks + 31) >> 5);
+        uint32_t used[4] = { 0u, 0u, 0u, 0u };
+        const int lim = top_b < (int) n_blks ? top_b : (int) n_blks;
+        for (int k = 0; k < lim; ++k) {
+            float bv = -1e30f;
+            int bi = -1, bj = -1;
+            for (int j = 0; j < max_j && j < 128; ++j) {
+                const int blk = j * 32 + lane;
+                if (blk >= n_blks) break;
+                if (!((used[j >> 5] >> (j & 31)) & 1u)) {
+                    const float v = row[blk];
+                    if (v > bv) {
+                        bv = v;
+                        bi = blk;
+                        bj = j;
+                    }
+                }
+            }
+            float wv = bv;
+            int   wi = bi;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float pv = __shfl_xor(wv, o, 32);
+                const int   pi = __shfl_xor(wi, o, 32);
+                if (pv > wv || (pv == wv && pi < wi)) {
+                    wv = pv;
+                    wi = pi;
+                }
+            }
+            if (wi >= 0 && bi == wi) {
+                used[bj >> 5] |= (1u << (bj & 31));
+                atomicOr(&s_flag[wi >> 5], 1u << (wi & 31));
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int cnt = 0;
+        const int nw = (int)((n_blks + 31) >> 5);
+        for (int w = 0; w < nw && w < 128 && cnt < FITQ_LMQ_MAX_RES_BLK; ++w) {
+            uint32_t m = s_flag[w];
+            while (m && cnt < FITQ_LMQ_MAX_RES_BLK) {
+                const int b = __ffs((int) m) - 1;
+                blk_list[cnt++] = (uint16_t)(w * 32 + b);
+                m &= (m - 1u);
+            }
+        }
+        *blk_cnt = cnt;
+    }
+}
+
+template <int MODE_ID, int L_BITS, int KS_C, int F_BITS, int SC, int DELTA, int W_WORDS>
+static __global__ void __launch_bounds__(128) fitq_lmq_rescore_gfx12_kernel(
+        const uint32_t * __restrict__ streams,
+        const float    * __restrict__ s_row,
+        const int8_t   * __restrict__ a8,
+        const float    * __restrict__ scale_x,
+        const int32_t  * __restrict__ sum_a,
+        const uint16_t * __restrict__ blk_list,
+        const int      * __restrict__ blk_cnt,
+        float          * __restrict__ res_vals,
+        int64_t          ntN,
+        int64_t          ntK,
+        int64_t          K,
+        int64_t          a_stride,
+        int64_t          M,
+        int64_t          n_vocab,
+        float            centre,
+        float            unit,
+        float            logit_scale,
+        float            softcap) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    constexpr bool SIGNED_SHIFT = (MODE_ID == 3) || (F_BITS >= 3);
+    const float centre_adj = SIGNED_SHIFT ? (centre - 128.0f) : centre;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int lane_m  = lane & 15;
+    const int c_half  = lane >> 4;
+    const int cnt     = *blk_cnt;
+    const int64_t out_stride = (int64_t) FITQ_LMQ_MAX_RES_BLK * FITQ_LMQ_BLK_ROWS;
+    const bool m_valid = (lane_m < M);
+    const int64_t m_clamped = m_valid ? lane_m : (M - 1);
+    const int64_t tile_stride = (int64_t) ntN * W_WORDS;
+
+    for (int idx = blockIdx.x; idx < cnt; idx += gridDim.x) {
+        const int64_t blk = blk_list[idx];
+        const int64_t ot  = blk * 4 + warp_id;
+
+        fitq_i32x8_t acc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        const uint32_t * tw_p = streams + ot * W_WORDS;
+        const int8_t * a8_p = a8 + m_clamped * a_stride + c_half * 8;
+
+        uint2 b2 = m_valid ? *(const uint2 *) a8_p : make_uint2(0u, 0u);
+        uint32_t w_lo = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tw_p[lane] : 0u) : tw_p[lane];
+        uint32_t w_hi = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tw_p[lane + 32] : 0u;
+
+        for (int64_t it = 0; it < ntK; ++it, tw_p += tile_stride, a8_p += 16) {
+            const bool has_nxt = (it + 1 < ntK);
+            uint2 b2_nxt = make_uint2(0u, 0u);
+            uint32_t w_lo_nxt = 0u, w_hi_nxt = 0u;
+            if (has_nxt) {
+                b2_nxt = m_valid ? *(const uint2 *)(a8_p + 16) : make_uint2(0u, 0u);
+                const uint32_t * tn = tw_p + tile_stride;
+                w_lo_nxt = (W_WORDS <= 32) ? ((lane < W_WORDS) ? tn[lane] : 0u) : tn[lane];
+                w_hi_nxt = (W_WORDS > 32 && lane + 32 < W_WORDS) ? tn[lane + 32] : 0u;
+            }
+            const fitq_i32x2_t a_vec = fitq_decode_pair_gfx12<MODE_ID, L_BITS, KS_C, F_BITS, SC, DELTA, W_WORDS>(lane, w_lo, w_hi);
+            const fitq_i32x2_t b_vec = { (int) b2.x, (int) b2.y };
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_vec, true, b_vec, acc, false);
+            if (has_nxt) {
+                b2 = b2_nxt;
+                w_lo = w_lo_nxt;
+                w_hi = w_hi_nxt;
+            }
+        }
+
+        if (m_valid) {
+            const float   sc_m  = (scale_x != nullptr) ? scale_x[lane_m] : *(const float   *)(a8 + lane_m * a_stride + K);
+            const int32_t sa_m  = (sum_a   != nullptr) ? sum_a[lane_m]   : *(const int32_t *)(a8 + lane_m * a_stride + K + 4);
+            const float   c_sub = centre_adj * (float) sa_m;
+            const float   sc_u  = sc_m * unit * logit_scale;
+            const int64_t row_base = ot * 16 + c_half * 8;
+            float * out_p = res_vals + (size_t) lane_m * out_stride + (size_t) idx * FITQ_LMQ_BLK_ROWS + warp_id * 16 + c_half * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int64_t n = row_base + l;
+                if (n < n_vocab) {
+                    float v = ((float) acc[l] - c_sub) * sc_u * s_row[n];
+                    if (softcap > 0.0f) {
+                        v = softcap * tanhf(v / softcap);
+                    }
+                    out_p[l] = v;
+                } else {
+                    out_p[l] = -1e30f;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(streams, s_row, a8, scale_x, sum_a, blk_list, blk_cnt, res_vals, ntN, ntK, K, a_stride, M, n_vocab, centre, unit, logit_scale, softcap);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void __launch_bounds__(256) fitq_lmq_exact_topk_kernel(
+        float          * __restrict__ res_vals,
+        const uint16_t * __restrict__ blk_list,
+        const int      * __restrict__ blk_cnt,
+        float          * __restrict__ dst,
+        int64_t          n_vocab,
+        int              top_k) {
+    const int m   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int cnt = *blk_cnt;
+    const int n_vals = cnt * FITQ_LMQ_BLK_ROWS;
+    float * row = res_vals + (size_t) m * ((size_t) FITQ_LMQ_MAX_RES_BLK * FITQ_LMQ_BLK_ROWS);
+    float * out_v = dst + (size_t) m * 2 * top_k;
+    float * out_i = out_v + top_k;
+
+    __shared__ float wv[8];
+    __shared__ int   wi[8];
+
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1e30f;
+        int   bl = 0;
+        for (int i = tid; i < n_vals; i += 256) {
+            const int tok = (int) blk_list[i >> 6] * FITQ_LMQ_BLK_ROWS + (i & 63);
+            if (tok >= n_vocab) continue;
+            const float v = row[i];
+            if (v > bv) {
+                bv = v;
+                bl = i;
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float pv = __shfl_xor(bv, o, 32);
+            const int   pl = __shfl_xor(bl, o, 32);
+            if (pv > bv || (pv == bv && pl < bl)) {
+                bv = pv;
+                bl = pl;
+            }
+        }
+        if ((tid & 31) == 0) {
+            wv[tid >> 5] = bv;
+            wi[tid >> 5] = bl;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float mv = wv[0];
+            int   ml = wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (wv[w] > mv || (wv[w] == mv && wi[w] < ml)) {
+                    mv = wv[w];
+                    ml = wi[w];
+                }
+            }
+            if (n_vals > 0) {
+                row[ml] = -1e30f;
+                out_v[k] = mv;
+                out_i[k] = (float)((int) blk_list[ml >> 6] * FITQ_LMQ_BLK_ROWS + (ml & 63));
+            } else {
+                out_v[k] = -1e30f;
+                out_i[k] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+static bool fitq_lmq1_get_or_build(
+        ggml_backend_cuda_context & ctx,
+        const uint32_t * w_ptr,
+        const float    * s_ptr,
+        int64_t N, int64_t K, int32_t code_id, float unit,
+        fitq_lmq1_entry & out) {
+    const int64_t ntN = N / 16;
+    const int64_t ntK = K / 16;
+    if ((ntK & 3) != 0 || (ntN & 3) != 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_fitq_lmq1_mutex);
+    for (const auto & e : g_fitq_lmq1_cache) {
+        if (e.device == ctx.device && e.key == w_ptr && e.N == N && e.K == K) {
+            out = e;
+            return true;
+        }
+    }
+
+    const size_t sign_bytes = (size_t)(ntK / 4) * (size_t) ntN * 32 * sizeof(uint32_t);
+    const size_t scl_bytes  = (size_t) N * sizeof(float);
+    const size_t guard_bytes = sign_bytes + scl_bytes + (size_t) 512 * 1024 * 1024;
+    if (!ggml_cuda_has_free_vram(ctx.device, guard_bytes)) {
+        GGML_LOG_WARN("%s: skipping 1-bit draft lm_head cache (insufficient free VRAM for %.1f MiB + 512 MiB headroom)\n",
+            __func__, (double)(sign_bytes + scl_bytes) / 1048576.0);
+        return false;
+    }
+    uint32_t * d_sign = nullptr;
+    float    * d_scl  = nullptr;
+    float    * d_abs  = nullptr;
+
+    if (cudaMalloc(&d_sign, sign_bytes) != cudaSuccess ||
+        cudaMalloc(&d_scl,  scl_bytes)  != cudaSuccess ||
+        cudaMalloc(&d_abs,  scl_bytes)  != cudaSuccess) {
+        if (d_sign) cudaFree(d_sign);
+        if (d_scl)  cudaFree(d_scl);
+        if (d_abs)  cudaFree(d_abs);
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    const struct ggml_fitq_code_info ci = ggml_fitq_get_code_info(code_id);
+    CUDA_CHECK(cudaMemsetAsync(d_abs, 0, scl_bytes, ctx.stream()));
+    dim3 bgrid((uint32_t) ntN, (uint32_t)(ntK / 4), 1);
+    bool ok = true;
+    switch (code_id) {
+        case GGML_FITQ_CODE_FQ4:   fitq_lmq1_build_kernel<2, 32,  8, 2, 1, 4, 32><<<bgrid, 32, 0, ctx.stream()>>>(w_ptr, d_abs, d_sign, ntN, ntK, ci.centre); break;
+        case GGML_FITQ_CODE_FQ4P5: fitq_lmq1_build_kernel<2, 32, 10, 2, 1, 4, 36><<<bgrid, 32, 0, ctx.stream()>>>(w_ptr, d_abs, d_sign, ntN, ntK, ci.centre); break;
+        case GGML_FITQ_CODE_FQ5:   fitq_lmq1_build_kernel<2, 32,  8, 3, 4, 7, 40><<<bgrid, 32, 0, ctx.stream()>>>(w_ptr, d_abs, d_sign, ntN, ntK, ci.centre); break;
+        case GGML_FITQ_CODE_FQ5P5: fitq_lmq1_build_kernel<2, 24,  6, 4, 3, 4, 44><<<bgrid, 32, 0, ctx.stream()>>>(w_ptr, d_abs, d_sign, ntN, ntK, ci.centre); break;
+        case GGML_FITQ_CODE_FQ6:   fitq_lmq1_build_kernel<3, 32,  8, 4, 3, 4, 48><<<bgrid, 32, 0, ctx.stream()>>>(w_ptr, d_abs, d_sign, ntN, ntK, ci.centre); break;
+        default: ok = false; break;
+    }
+    if (!ok) {
+        cudaFree(d_sign);
+        cudaFree(d_scl);
+        cudaFree(d_abs);
+        return false;
+    }
+    fitq_lmq1_finalize_scl_kernel<<<(uint32_t)((N + 255) / 256), 256, 0, ctx.stream()>>>(d_abs, s_ptr, d_scl, N, K, unit);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    cudaFree(d_abs);
+
+    fitq_lmq1_entry entry{ ctx.device, w_ptr, N, K, d_sign, d_scl };
+    g_fitq_lmq1_cache.push_back(entry);
+    GGML_LOG_INFO("%s: built 1-bit draft lm_head screen cache for [%lld, %lld] (%.1f MiB VRAM)\n",
+        __func__, (long long) N, (long long) K, (double)(sign_bytes + scl_bytes) / 1048576.0);
+    out = entry;
+    return true;
+}
+
+#endif // defined(GGML_USE_HIP)
+
+static __global__ void __launch_bounds__(256) fitq_full_logits_topk_kernel(
+        const float * __restrict__ logits,
+        float       * __restrict__ dst,
+        int64_t       N,
+        int64_t       n_vocab,
+        int           top_k,
+        float         logit_scale,
+        float         softcap) {
+    const int m   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * src = logits + (size_t) m * N;
+    float * out_v = dst + (size_t) m * 2 * top_k;
+    float * out_i = out_v + top_k;
+
+    __shared__ float wv[8];
+    __shared__ int   wi[8];
+    __shared__ int   picked[32];
+
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1e30f;
+        int   bl = 0;
+        for (int i = tid; i < (int) n_vocab; i += 256) {
+            bool skip = false;
+            for (int p = 0; p < k; ++p) {
+                if (picked[p] == i) { skip = true; break; }
+            }
+            if (skip) continue;
+            const float v = src[i];
+            if (v > bv) {
+                bv = v;
+                bl = i;
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float pv = ggml_cuda_shfl_xor(bv, o, 32);
+            const int   pl = ggml_cuda_shfl_xor(bl, o, 32);
+            if (pv > bv || (pv == bv && pl < bl)) {
+                bv = pv;
+                bl = pl;
+            }
+        }
+        if ((tid & 31) == 0) {
+            wv[tid >> 5] = bv;
+            wi[tid >> 5] = bl;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float mv = wv[0];
+            int   ml = wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (wv[w] > mv || (wv[w] == mv && wi[w] < ml)) {
+                    mv = wv[w];
+                    ml = wi[w];
+                }
+            }
+            float val = mv * logit_scale;
+            if (softcap > 0.0f) {
+                val = softcap * tanhf(val / softcap);
+            }
+            out_v[k] = val;
+            out_i[k] = (float) ml;
+            picked[k] = ml;
+        }
+        __syncthreads();
+    }
+}
+
+void ggml_cuda_op_fitq_mul_mat_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * streams = dst->src[0];
+    const ggml_tensor * s_row   = dst->src[1];
+    const ggml_tensor * x       = dst->src[2];
+
+    const int32_t code_id    = ggml_get_op_params_i32(dst, 0);
+    const int32_t unit_bits  = ggml_get_op_params_i32(dst, 1);
+    const int32_t top_k      = ggml_get_op_params_i32(dst, 2);
+    const int32_t n_vocab    = ggml_get_op_params_i32(dst, 3);
+    const int32_t scale_bits = ggml_get_op_params_i32(dst, 4);
+    const int32_t cap_bits   = ggml_get_op_params_i32(dst, 5);
+    float unit = 0.0f, logit_scale = 1.0f, softcap = 0.0f;
+    memcpy(&unit,        &unit_bits,  sizeof(unit));
+    memcpy(&logit_scale, &scale_bits, sizeof(logit_scale));
+    memcpy(&softcap,     &cap_bits,   sizeof(softcap));
+
+    const int64_t ntN = streams->ne[1];
+    const int64_t ntK = streams->ne[2];
+    const int64_t N   = ntN * 16;
+    const int64_t K   = ntK * 16;
+    const int64_t M   = ggml_nrows(x);
+    const bool x_is_i8 = (x->type == GGML_TYPE_I8);
+    const int64_t a_stride = x_is_i8 ? (K + 16) : K;
+
+    const char * env_lmq = getenv("GGML_FITQ_DRAFT_LMQ");
+    const bool use_lmq = (env_lmq == nullptr || atoi(env_lmq) != 0);
+
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const struct ggml_fitq_code_info ci = ggml_fitq_get_code_info(code_id);
+    if (use_lmq && ci.V == 4 && M >= 1 && M <= 16 && (K % 128 == 0) &&
+        (N % FITQ_LMQ_BLK_ROWS == 0) && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc))) {
+        fitq_lmq1_entry lmq;
+        if (fitq_lmq1_get_or_build(ctx, (const uint32_t *) streams->data, (const float *) s_row->data, N, K, code_id, unit, lmq)) {
+            ggml_cuda_pool_alloc<int8_t>   a8_alloc(ctx.pool());
+            ggml_cuda_pool_alloc<float>    sc_alloc(ctx.pool());
+            ggml_cuda_pool_alloc<int32_t>  sa_alloc(ctx.pool());
+            const int8_t  * a8_ptr = x_is_i8 ? (const int8_t *) x->data : nullptr;
+            const float   * sc_ptr = nullptr;
+            const int32_t * sa_ptr = nullptr;
+            if (!x_is_i8) {
+                a8_alloc.alloc((size_t)(K * M));
+                sc_alloc.alloc((size_t) M);
+                sa_alloc.alloc((size_t) M);
+                fitq_quantize_a8_token_kernel<256><<<(uint32_t) M, 256, 0, ctx.stream()>>>(
+                    (const float *) x->data, a8_alloc.get(), sc_alloc.get(), sa_alloc.get(), K);
+                a8_ptr = a8_alloc.get();
+                sc_ptr = sc_alloc.get();
+                sa_ptr = sa_alloc.get();
+            }
+
+            const int64_t n_blks = N / FITQ_LMQ_BLK_ROWS;
+            const size_t res_elems = (size_t) M * (size_t) FITQ_LMQ_MAX_RES_BLK * FITQ_LMQ_BLK_ROWS;
+            ggml_cuda_pool_alloc<float>    blk_max_alloc(ctx.pool(), (size_t) M * n_blks);
+            ggml_cuda_pool_alloc<uint16_t> blk_list_alloc(ctx.pool(), (size_t) FITQ_LMQ_MAX_RES_BLK);
+            ggml_cuda_pool_alloc<int>      blk_cnt_alloc(ctx.pool(), 1);
+            ggml_cuda_pool_alloc<float>    res_vals_alloc(ctx.pool(), res_elems);
+
+            fitq_lmq1_screen_gfx12_kernel<<<(uint32_t) n_blks, 128, 0, ctx.stream()>>>(
+                lmq.d_sign, lmq.d_scl, a8_ptr, sc_ptr, blk_max_alloc.get(),
+                ntN, ntK, K, a_stride, M, n_vocab, n_blks);
+
+            fitq_lmq_pick_blks_kernel<<<1, 512, 0, ctx.stream()>>>(
+                blk_max_alloc.get(), n_blks, (int) M, FITQ_LMQ_TOP_B,
+                blk_list_alloc.get(), blk_cnt_alloc.get());
+
+            const uint32_t * w_ptr = (const uint32_t *) streams->data;
+            const float    * s_ptr = (const float *) s_row->data;
+            const uint32_t rgrid = 256;
+            switch (code_id) {
+                case GGML_FITQ_CODE_FQ4:   fitq_lmq_rescore_gfx12_kernel<2, 32,  8, 2, 1, 4, 32><<<rgrid, 128, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, blk_list_alloc.get(), blk_cnt_alloc.get(), res_vals_alloc.get(), ntN, ntK, K, a_stride, M, n_vocab, ci.centre, unit, logit_scale, softcap); break;
+                case GGML_FITQ_CODE_FQ4P5: fitq_lmq_rescore_gfx12_kernel<2, 32, 10, 2, 1, 4, 36><<<rgrid, 128, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, blk_list_alloc.get(), blk_cnt_alloc.get(), res_vals_alloc.get(), ntN, ntK, K, a_stride, M, n_vocab, ci.centre, unit, logit_scale, softcap); break;
+                case GGML_FITQ_CODE_FQ5:   fitq_lmq_rescore_gfx12_kernel<2, 32,  8, 3, 4, 7, 40><<<rgrid, 128, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, blk_list_alloc.get(), blk_cnt_alloc.get(), res_vals_alloc.get(), ntN, ntK, K, a_stride, M, n_vocab, ci.centre, unit, logit_scale, softcap); break;
+                case GGML_FITQ_CODE_FQ5P5: fitq_lmq_rescore_gfx12_kernel<2, 24,  6, 4, 3, 4, 44><<<rgrid, 128, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, blk_list_alloc.get(), blk_cnt_alloc.get(), res_vals_alloc.get(), ntN, ntK, K, a_stride, M, n_vocab, ci.centre, unit, logit_scale, softcap); break;
+                case GGML_FITQ_CODE_FQ6:   fitq_lmq_rescore_gfx12_kernel<3, 32,  8, 4, 3, 4, 48><<<rgrid, 128, 0, ctx.stream()>>>(w_ptr, s_ptr, a8_ptr, sc_ptr, sa_ptr, blk_list_alloc.get(), blk_cnt_alloc.get(), res_vals_alloc.get(), ntN, ntK, K, a_stride, M, n_vocab, ci.centre, unit, logit_scale, softcap); break;
+                default: break;
+            }
+
+            fitq_lmq_exact_topk_kernel<<<(uint32_t) M, 256, 0, ctx.stream()>>>(
+                res_vals_alloc.get(), blk_list_alloc.get(), blk_cnt_alloc.get(),
+                (float *) dst->data, n_vocab, top_k);
+            return;
+        }
+    }
+#endif
+
+    // fallback: full FITQ matmul into scratch + exact top-k
+    ggml_cuda_pool_alloc<float> logits_alloc(ctx.pool(), (size_t) N * M);
+    ggml_tensor tmp = *dst;
+    tmp.op   = GGML_OP_FITQ_MUL_MAT;
+    tmp.data = logits_alloc.get();
+    tmp.ne[0] = N;
+    tmp.ne[1] = M;
+    tmp.ne[2] = 1;
+    tmp.ne[3] = 1;
+    tmp.src[3] = nullptr;
+    ggml_set_op_params_i32(&tmp, 0, code_id);
+    ggml_set_op_params_i32(&tmp, 1, unit_bits);
+    ggml_set_op_params_i32(&tmp, 2, 1);
+    ggml_cuda_op_fitq_mul_mat(ctx, &tmp);
+
+    fitq_full_logits_topk_kernel<<<(uint32_t) M, 256, 0, ctx.stream()>>>(
+        logits_alloc.get(), (float *) dst->data, N, n_vocab, top_k, logit_scale, softcap);
 }

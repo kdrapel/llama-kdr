@@ -560,6 +560,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_FITQ_MUL_MAT:
         case GGML_OP_FITQ_GET_ROWS:
             return true;
+        case GGML_OP_FITQ_MUL_MAT_TOPK:
+            return false;
         case GGML_OP_SILU_BACK:
         case GGML_OP_SIGMOID_BACK:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) && src1->type == src0->type;

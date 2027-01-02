@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_COPY,           // adaptive prompt-copy speculative decoding
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -350,6 +351,7 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    int32_t tree_size = 0; // DFlash2 best-first tree verification size (0 = disabled/linear, 2..32)
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -400,6 +402,11 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_copy {
+    int32_t n_min = 16;
+    int32_t n_max = 31;
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -415,6 +422,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_copy copy;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -1178,6 +1186,7 @@ struct common_batch {
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        uint32_t     tree_anc_mask = 0; // see llama_batch_ext_set_tree_mask()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
         const embd_source * source = nullptr;

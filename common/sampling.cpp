@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "speculative.h"
 
 #include "common.h"
 #include "fit.h"
@@ -884,6 +885,176 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+}
+
+common_sampler_tree_accept_result common_sampler_sample_and_accept_tree(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const std::vector<int> & idxs,
+        const common_speculative_tree & tree,
+        bool use_rejection,
+        bool grammar_first) {
+    const int32_t W = (int32_t) tree.tokens.size();
+    GGML_ASSERT(W >= 1 && (int32_t) idxs.size() == W);
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    common_sampler_tree_accept_result res;
+    res.tokens.reserve(W + 1);
+    res.nodes.reserve(W);
+
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::vector<llama_token_data> cand_mask;
+    std::vector<double> p_vals;
+    std::vector<double> q_vals;
+    std::vector<int32_t> at;
+    std::vector<llama_token_data> residual;
+
+    const bool can_reject = use_rejection && tree.top_k > 0 && !tree.cand.empty() && tree.q.size() == (size_t) W && tree.pick.size() == (size_t) W;
+
+    int32_t cur = 0;
+    while (cur >= 0) {
+        res.nodes.push_back(cur);
+        const int32_t d = tree.depth[cur];
+
+        if (!can_reject) {
+            const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[cur], grammar_first);
+            common_sampler_accept(gsmpl, id, true);
+            res.tokens.push_back(id);
+
+            if (llama_vocab_is_eog(vocab, id)) {
+                break;
+            }
+
+            int32_t next = -1;
+            for (int32_t m = cur + 1; m < W; ++m) {
+                if (tree.parent[m] == cur && tree.tokens[m] == id) {
+                    next = m;
+                    break;
+                }
+            }
+            cur = next;
+            continue;
+        }
+
+        // lossless multi-round rejection sampling over the children of cur
+        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[cur], grammar_first);
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+
+        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+        if (masked) {
+            cand_mask.assign(cur_p->data, cur_p->data + cur_p->size);
+            llama_token_data_array arr = { cand_mask.data(), cand_mask.size(), -1, false };
+            llama_sampler_apply(gsmpl->grmr, &arr);
+        }
+
+        p_vals.resize(cur_p->size);
+        double p_sum = 0.0;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            const double pk = (masked && cand_mask[k].logit == -INFINITY) ? 0.0 : (double) cur_p->data[k].p;
+            p_vals[k] = pk;
+            p_sum += pk;
+        }
+        const double inv_p = p_sum > 0.0 ? 1.0 / p_sum : 0.0;
+        double mass = 1.0;
+
+        auto first_child = [&](int32_t node) {
+            for (int32_t m = node + 1; m < W; ++m) {
+                if (tree.parent[m] == node) return m;
+            }
+            return -1;
+        };
+        auto next_child = [&](int32_t node, int32_t prev) {
+            for (int32_t m = prev + 1; m < W; ++m) {
+                if (tree.parent[m] == node) return m;
+            }
+            return -1;
+        };
+
+        int32_t m = first_child(cur);
+        int32_t accepted_child = -1;
+        if (m >= 0 && d < (int32_t) tree.cand.size()) {
+            const int32_t tk = tree.top_k;
+            const auto & dcand = tree.cand[d];
+            at.assign(tk, -1);
+            for (size_t i = 0; i < cur_p->size; ++i) {
+                for (int32_t k = 0; k < tk; ++k) {
+                    if (cur_p->data[i].id == dcand[k]) {
+                        at[k] = (int32_t) i;
+                    }
+                }
+            }
+            q_vals.resize(tk);
+            for (int32_t k = 0; k < tk; ++k) {
+                q_vals[k] = (double) tree.q[cur][k];
+            }
+            for (; m >= 0; m = next_child(cur, m)) {
+                double z = 0.0;
+                for (double w : q_vals) z += w;
+                const int32_t x = tree.pick[m];
+                if (x < 0 || x >= tk || q_vals[x] <= 0.0 || z <= 0.0) {
+                    continue;
+                }
+                const double px = (at[x] >= 0) ? p_vals[at[x]] * inv_p : 0.0;
+                if (uni(gsmpl->rng) * mass * q_vals[x] < px * z) {
+                    accepted_child = m;
+                    break;
+                }
+                double new_mass = mass;
+                for (int32_t k = 0; k < tk; ++k) {
+                    if (at[k] >= 0) {
+                        const double old_p = p_vals[at[k]] * inv_p;
+                        const double next_p = std::max(0.0, old_p - mass * q_vals[k] / z);
+                        new_mass -= (old_p - next_p);
+                        p_vals[at[k]] = next_p / (inv_p > 0.0 ? inv_p : 1.0);
+                    }
+                }
+                mass = std::max(0.0, new_mass);
+                q_vals[x] = 0.0;
+                if (mass <= 0.0) {
+                    accepted_child = m;
+                    break;
+                }
+            }
+        }
+
+        if (accepted_child >= 0) {
+            const llama_token id = tree.tokens[accepted_child];
+            common_sampler_accept(gsmpl, id, true);
+            res.tokens.push_back(id);
+            if (llama_vocab_is_eog(vocab, id)) {
+                break;
+            }
+            cur = accepted_child;
+        } else {
+            // draw bonus token from residual distribution
+            residual.clear();
+            double rsum = 0.0;
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const double r = p_vals[k] * inv_p;
+                if (r > 0.0) {
+                    residual.push_back({ cur_p->data[k].id, 0.0f, (float) r });
+                    rsum += r;
+                }
+            }
+            llama_token id = id_tgt;
+            if (rsum > 0.0) {
+                double u = uni(gsmpl->rng) * rsum;
+                id = residual.back().id;
+                for (const auto & e : residual) {
+                    u -= (double) e.p;
+                    if (u <= 0.0) {
+                        id = e.id;
+                        break;
+                    }
+                }
+            }
+            common_sampler_accept(gsmpl, id, true);
+            res.tokens.push_back(id);
+            break;
+        }
+    }
+
+    return res;
 }
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {

@@ -200,6 +200,7 @@ struct server_batch {
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
+        uint32_t tree_anc_mask = 0;
         int32_t i_embd = -1;
         const server_media * media = nullptr;
     };
@@ -312,6 +313,11 @@ struct server_batch {
         tokens[idx].attn_scope = scope;
     }
 
+    void set_tree_mask(int32_t idx, uint32_t anc_mask) {
+        GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
+        tokens[idx].tree_anc_mask = anc_mask;
+    }
+
     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
     void render(int32_t off, int32_t n_tokens) {
         GGML_ASSERT(off >= 0 && off < size());
@@ -330,6 +336,7 @@ struct server_batch {
             view.tokens.back().span       = t.span;
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
+            view.tokens.back().tree_anc_mask = t.tree_anc_mask;
         }
     }
 };
@@ -374,6 +381,8 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    common_speculative_tree spec_tree;
+    llama_pos spec_tree_pos0 = 0;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -734,7 +743,17 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
-        if (spec_draft.empty()) {
+        if (spec_tree.tokens.size() > 1) {
+            GGML_ASSERT(spec_i_batch.empty());
+            const size_t W = spec_tree.tokens.size();
+            const llama_pos pos0 = prompt.tokens.pos_next();
+            spec_tree_pos0 = pos0;
+            for (size_t m = 0; m < W; ++m) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(id, spec_tree.tokens[m], pos0 + spec_tree.depth[m], true, false);
+                batch.set_tree_mask(batch.size() - 1, spec_tree.anc_mask[m]);
+            }
+        } else if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.size();
 
@@ -4235,6 +4254,7 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.spec_tree.clear();
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -4256,17 +4276,21 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const bool allow_tree  =
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                            params_base.speculative.draft.tree_size > 1;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting    = */ true,
+                            /* .n_max       = */ n_draft_max,
+                            /* .pos0        = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last     = */ slot.sampled,
+                            /* .prompt      = */ &slot.spec_prompt,
+                            /* .result      = */ &slot.spec_draft,
+                            /* .result_q    = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_tree = */ allow_tree ? &slot.spec_tree : nullptr,
+                            /* .temp        = */ slot.task->params.sampling.temp,
+                            /* .seed        = */ slot.task->params.sampling.seed,
                         };
 
                         drafting.push_back(&slot);
@@ -5220,16 +5244,62 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool skip_spec_process = false;
+            for (const auto & t : batch.view.tokens) {
+                if (t.tree_anc_mask != 0) {
+                    skip_spec_process = true;
+                    break;
+                }
+            }
+            if (!skip_spec_process && !batch.view.tokens.empty() && !batch.view.has_embd() &&
+                    ctx_dft != nullptr && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                // Skip draft injection for prompt chunks outside a pure-SWA draft model's window.
+                const llama_model * model_dft = llama_get_model(ctx_dft);
+                const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+                char markov_buf[16] = {0};
+                const bool has_markov = llama_model_meta_val_str(model_dft, "dflash.has_markov_context", markov_buf, sizeof(markov_buf)) >= 0 &&
+                        std::strcmp(markov_buf, "true") == 0;
+                if (n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft) && !has_markov) {
+                    bool all_outside = true;
+                    for (const auto & t : batch.view.tokens) {
+                        if (t.seq_id < 0 || (size_t) t.seq_id >= slots.size() || slots[t.seq_id].id != t.seq_id) {
+                            all_outside = false;
+                            break;
+                        }
+                        const auto & s = slots[t.seq_id];
+                        if (s.state != SLOT_STATE_PROCESSING_PROMPT || s.task == nullptr) {
+                            all_outside = false;
+                            break;
+                        }
+                        const llama_pos prompt_end_pos = s.prompt.tokens.pos_next() + (llama_pos) (s.task->n_tokens() - s.prompt.n_tokens()) - 1;
+                        if (prompt_end_pos - t.pos[0] < n_swa_dft) {
+                            all_outside = false;
+                            break;
+                        }
+                    }
+                    if (all_outside) {
+                        skip_spec_process = true;
+                        llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+                        for (const auto & t : batch.view.tokens) {
+                            if (llama_memory_seq_pos_max(mem_dft, t.seq_id) >= 0) {
+                                llama_memory_seq_rm(mem_dft, t.seq_id, -1, -1);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!skip_spec_process) {
+                bool ok = true;
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+                if (!ok) {
+                    SRV_ERR("%s", "failed to process speculative batch\n");
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                    // TODO: handle error
+                    throw std::runtime_error("failed to process speculative batch");
+                }
             }
         }
 
@@ -5408,7 +5478,28 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (slot.spec_tree.tokens.size() > 1) {
+                    auto tres = common_sampler_sample_and_accept_tree(
+                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_tree,
+                            slot.use_spec_rejection());
+
+                    GGML_ASSERT(llama_memory_seq_tree_commit(
+                            llama_get_memory(slot.ctx_tgt), slot.id,
+                            tres.nodes.data(), (int32_t) tres.nodes.size()));
+
+                    std::vector<int32_t>   target_rows;
+                    std::vector<llama_pos> positions;
+                    target_rows.reserve(tres.nodes.size());
+                    positions.reserve(tres.nodes.size());
+                    for (size_t k = 0; k < tres.nodes.size(); ++k) {
+                        target_rows.push_back(spec_i_batch[tres.nodes[k]]);
+                        positions.push_back(slot.spec_tree_pos0 + (llama_pos) k);
+                    }
+                    GGML_ASSERT(common_speculative_process_rows(spec.get(), slot.id, target_rows, positions));
+
+                    accepted = std::move(tres.tokens);
+                    slot.spec_tree.clear();
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,

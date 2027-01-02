@@ -5625,6 +5625,18 @@ bool llama_memory_seq_rm(
     return mem->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_seq_tree_commit(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+       const int32_t * kept_nodes,
+               int32_t n_kept) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->seq_tree_commit(seq_id, kept_nodes, n_kept);
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,

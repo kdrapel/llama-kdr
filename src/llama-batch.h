@@ -70,6 +70,7 @@ struct llama_ubatch {
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
+    uint32_t     *  tree_anc_mask; // [n_tokens], NULL if not a tree ubatch, see llama_batch_ext_set_tree_mask()
 
     struct data_t {
         const ggml_tensor * embd_tensor = nullptr;
@@ -89,6 +90,7 @@ struct llama_ubatch {
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
+        std::vector<uint32_t>       tree_anc_mask;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -145,6 +147,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        uint32_t     tree_anc_mask = 0; // see llama_batch_ext_set_tree_mask()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
@@ -190,6 +193,7 @@ struct llama_batch_ext {
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
+    bool set_tree_mask(int32_t idx, uint32_t anc_mask);
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -283,6 +287,7 @@ private:
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
+    std::vector<uint32_t>       tree_anc_mask; // empty if not a tree ubatch
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

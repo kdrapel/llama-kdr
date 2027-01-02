@@ -4548,6 +4548,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
+        {"--spec-draft-tree-size"}, "N",
+        string_format("DFlash2 best-first tree verification size (0 = linear, 2..32; default: %d)", params.speculative.draft.tree_size),
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 2 || value > 32)) {
+                throw std::invalid_argument("spec-draft-tree-size must be 0 or between 2 and 32 inclusive");
+            }
+            params.speculative.draft.tree_size = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-copy-n-min"}, "N",
+        string_format("minimum suffix match length for copy speculative decoding (default: %d)", params.speculative.copy.n_min),
+        [](common_params & params, int value) {
+            if (value < 8 || value > 512) {
+                throw std::invalid_argument("copy n-min must be between 8 and 512 inclusive");
+            }
+            params.speculative.copy.n_min = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-copy-n-max"}, "N",
+        string_format("maximum draft tokens for copy speculative decoding (default: %d)", params.speculative.copy.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 128) {
+                throw std::invalid_argument("copy n-max must be between 1 and 128 inclusive");
+            }
+            params.speculative.copy.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {

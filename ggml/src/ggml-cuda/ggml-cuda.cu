@@ -2369,6 +2369,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_FITQ_GET_ROWS:
             ggml_cuda_op_fitq_get_rows(ctx, dst);
             break;
+        case GGML_OP_FITQ_MUL_MAT_TOPK:
+            ggml_cuda_op_fitq_mul_mat_topk(ctx, dst);
+            break;
         case GGML_OP_CUSTOM:
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
@@ -3599,6 +3602,23 @@ static bool ggml_hip_win32_get_dxgi_free_memory(size_t hip_total, size_t * out_f
 }
 #endif // defined(_WIN32) && defined(GGML_USE_HIP)
 
+bool ggml_cuda_has_free_vram(int device, size_t min_bytes) {
+    ggml_cuda_set_device(device);
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+    size_t dxgi_free = 0;
+    if (ggml_hip_win32_get_dxgi_free_memory(total_bytes, &dxgi_free) && dxgi_free < free_bytes) {
+        free_bytes = dxgi_free;
+    }
+#endif
+    return free_bytes >= min_bytes;
+}
+
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
@@ -4242,6 +4262,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_FITQ_GET_ROWS:
             return (op->src[0]->type == GGML_TYPE_I8  && op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_I32) ||
                    (op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32);
+        case GGML_OP_FITQ_MUL_MAT_TOPK:
+            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_I8) &&
+                   op->ne[0] > 0 && op->ne[0] <= 32 && op->ne[2] <= 16;
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:

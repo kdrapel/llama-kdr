@@ -237,6 +237,13 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
+// bitmask of ancestor nodes (including self) within a speculative tree ubatch (up to 32 nodes)
+// 0 (default) means normal causal masking
+LLAMA_API bool llama_batch_ext_set_tree_mask(struct llama_batch_ext * batch, int32_t idx, uint32_t anc_mask);
+
+// retain only the KV cells of the accepted node indices from the last tree ubatch of seq_id
+LLAMA_API bool llama_memory_seq_tree_commit(llama_memory_t mem, llama_seq_id seq_id, const int32_t * kept_nodes, int32_t n_kept);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

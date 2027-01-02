@@ -1132,9 +1132,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FITQ_HADAMARD",
     "FITQ_MUL_MAT",
     "FITQ_GET_ROWS",
+    "FITQ_MUL_MAT_TOPK",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1253,9 +1254,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "fitq_hadamard(x,s)",
     "fitq_mul_mat(w,s,x)",
     "fitq_get_rows(q,s,ids)",
+    "fitq_mul_mat_topk(w,s,x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6522,6 +6524,49 @@ struct ggml_tensor * ggml_fitq_mul_mat(
     result->src[1] = s_row;
     result->src[2] = x;
     result->src[3] = out_signs;
+
+    return result;
+}
+
+// ggml_fitq_mul_mat_topk
+
+struct ggml_tensor * ggml_fitq_mul_mat_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * s_row,
+        struct ggml_tensor  * x,
+        int32_t               code_id,
+        float                 unit,
+        int32_t               top_k,
+        int32_t               n_vocab,
+        float                 logit_scale,
+        float                 softcap) {
+    GGML_ASSERT(streams->type == GGML_TYPE_I32);
+    GGML_ASSERT(s_row->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_I8);
+    GGML_ASSERT(s_row->ne[0] == streams->ne[1] * 16);
+    GGML_ASSERT((x->type == GGML_TYPE_F32 && x->ne[0] == streams->ne[2] * 16) ||
+                (x->type == GGML_TYPE_I8  && x->ne[0] == streams->ne[2] * 16 + 16));
+    GGML_ASSERT(top_k > 0 && top_k <= 32);
+
+    int64_t ne[GGML_MAX_DIMS] = { top_k, 2, x->ne[1], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+
+    int32_t unit_bits = 0, scale_bits = 0, cap_bits = 0;
+    memcpy(&unit_bits,  &unit,        sizeof(unit_bits));
+    memcpy(&scale_bits, &logit_scale, sizeof(scale_bits));
+    memcpy(&cap_bits,   &softcap,     sizeof(cap_bits));
+    ggml_set_op_params_i32(result, 0, code_id);
+    ggml_set_op_params_i32(result, 1, unit_bits);
+    ggml_set_op_params_i32(result, 2, top_k);
+    ggml_set_op_params_i32(result, 3, n_vocab);
+    ggml_set_op_params_i32(result, 4, scale_bits);
+    ggml_set_op_params_i32(result, 5, cap_bits);
+
+    result->op     = GGML_OP_FITQ_MUL_MAT_TOPK;
+    result->src[0] = streams;
+    result->src[1] = s_row;
+    result->src[2] = x;
 
     return result;
 }

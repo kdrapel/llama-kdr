@@ -53,6 +53,34 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+struct common_speculative_tree {
+    std::vector<llama_token> tokens;   // W nodes, tokens[0] = anchor
+    std::vector<int32_t>     parent;   // parent[0] = -1, 0 <= parent[m] < m
+    std::vector<int32_t>     depth;    // depth[0] = 0, depth[m] = depth[parent[m]] + 1
+    std::vector<uint32_t>    anc_mask; // bit b set iff b is ancestor of m (including m)
+
+    // optional metadata for lossless stochastic tree rejection sampling
+    int32_t                               top_k = 0;
+    std::vector<std::vector<llama_token>> cand; // [max_depth][top_k]
+    std::vector<std::vector<float>>       q;    // [W][top_k]
+    std::vector<int32_t>                  pick; // [W] candidate index in cand[depth[parent]]
+
+    void clear() {
+        tokens.clear();
+        parent.clear();
+        depth.clear();
+        anc_mask.clear();
+        top_k = 0;
+        cand.clear();
+        q.clear();
+        pick.clear();
+    }
+
+    bool empty() const {
+        return tokens.empty();
+    }
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -76,6 +104,9 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // optional speculative tree output (DFlash2 tree verification when tree_size > 1)
+    common_speculative_tree * result_tree = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -88,6 +119,13 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// inject specific target batch rows (e.g. accepted path of a speculative tree) into the draft context
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const std::vector<int32_t> & target_rows,
+        const std::vector<llama_pos> & positions);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
